@@ -1,0 +1,45 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# PlatformIO
+.pio/
+
+# Rebuilt Arduino libraries (307 MB); see firmware/arduino_libs/
+/firmware/arduino-libs-64k/
+
+# Datasets: raw downloads and generated YOLO builds
+/data/datasets/
+/data/yolo*/
+/scut_head_samples/
+
+# Base model weights
+/weights/
+
+# Outputs: captures (can include photos of people), stress-test logs and training runs.
+# Only the deployed model and the benchmark summary are kept. To keep another run, add a line like the last one.
+/runs/*
+!/runs/detect/
+/runs/detect/*
+!/runs/detect/benchmark_summary.*
+!/runs/detect/yolo11n_p3p4_head_320_rebal_e80/
+
+# Project archive
+/FinalFiles.zip
+
+# Secrets and personal settings
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

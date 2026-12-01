@@ -1,0 +1,74 @@
+{
+  "conf": 0.34,
+  "trigger_conf": 0.1,
+  "iou": 0.55,
+  "imgsz": 320,
+  "source": "board_sim_int8_tune",
+  "updated_at_utc": "2026-11-29T21:45:07.421486+00:00",
+  "metrics": {
+    "count_score": 0.0674,
+    "f1": 0.9122,
+    "mae": 1.705,
+    "neg_fp_per_img": 0.0,
+    "passes": 4.5987
+  },
+  "history": {
+    "train_tune_best": {
+      "conf": 0.35,
+      "trigger_conf": 0.1,
+      "count_score": 0.0641,
+      "f1": 0.9213,
+      "neg_fp_per_img": 0.0,
+      "passes": 4.0655
+    },
+    "train_tune": {
+      "conf": 0.35,
+      "trigger_conf": 0.1,
+      "count_score": 0.0641,
+      "f1": 0.9213,
+      "mae": 1.4101,
+      "neg_fp_per_img": 0.0,
+      "passes": 4.0655
+    },
+    "eval_test": {
+      "conf": 0.35,
+      "trigger_conf": 0.1,
+      "count_score": 0.0843,
+      "f1": 0.9137,
+      "balanced_f1": 0.9093,
+      "mae": 1.7611,
+      "bias": 0.4498,
+      "neg_fp_per_img": 0.0,
+      "passes": 4.117
+    },
+    "quant_int8_test": {
+      "conf": 0.25,
+      "trigger_conf": 0.1,
+      "count_score": 0.1171,
+      "f1": 0.8913,
+      "mae": 2.6227,
+      "neg_fp_per_img": 0.0,
+      "passes": 4.0132
+    },
+    "board_sim_int8_tune": {
+      "conf": 0.34,
+      "trigger_conf": 0.1,
+      "count_score": 0.0674,
+      "f1": 0.9122,
+      "mae": 1.705,
+      "neg_fp_per_img": 0.0,
+      "passes": 4.5987
+    }
+  },
+  "recommended_trigger_conf": 0.1,
+  "quant": {
+    "calib_algorithm": "percentile",
+    "percentile": 0.9999,
+    "cls_exponent": -4,
+    "calib_tiles": 1024,
+    "tqt_steps": 0,
+    "equalization": false,
+    "bias_correct": false,
+    "int16_head": false
+  }
+}

@@ -1,0 +1,57 @@
+FLASHING THE ESP32-S3-CAM (N16R8) WITH PLATFORMIO
+=================================================
+
+Run these commands from the firmware/ folder. Connect the board's native USB
+port and close any program using it, such as webcam_viewer.py.
+If "pio" is not found, use ~/.local/bin/pio instead.
+On a new computer or a fresh clone, do step 0 first.
+
+The port is usually /dev/ttyACM0. To check:
+    pio device list
+
+0. Get the 64 KB cache libraries (once per computer)
+   They are not in git. The firmware needs them in
+   firmware/arduino-libs-64k/esp32s3-libs. Use one of these options:
+
+   a) Copy that folder (307 MB) from a computer that has it.
+
+   b) Use an existing arduino-libs-64k work folder with a finished build:
+    arduino_libs/rebuild_arduino_libs.sh --work-dir /path/to/arduino-libs-64k install
+
+   c) Rebuild them. This needs Linux, PyYAML, internet access, 25 GB free and
+      several GB of downloads. The work folder's path cannot contain spaces.
+      The script needs PlatformIO's standard package, version 3.3.12:
+    pio pkg install -g -t "platformio/framework-arduinoespressif32-esp32s3-libs@3.3.12"
+    arduino_libs/rebuild_arduino_libs.sh --work-dir /path/to/arduino-libs-64k
+
+   Without the libraries, the build stops with "Can not create a symbolic link".
+   If PlatformIO has a saved link to another copy, it uses that copy instead.
+   Do not remove platform_packages from platformio.ini: that selects the
+   standard 32 KB libraries, and the build stops with "Wrong Arduino libraries".
+
+1. Build only
+    pio run
+
+2. Build and flash the firmware (does not change the model)
+    pio run -t upload --upload-port /dev/ttyACM0
+
+   To make the camera capture all the time (off by default):
+    PLATFORMIO_BUILD_FLAGS="-DCAMERA_CONTINUOUS=1" pio run -t upload --upload-port /dev/ttyACM0
+   Run the normal upload command again to turn it off.
+
+3. Flash the model (first time, or when the model changes)
+   "pio run -t upload" does not flash the model. Use best_split40.espdl, not
+   best.espdl:
+    ~/.platformio/packages/tool-esptool/esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 --before default-reset --after hard-reset write-flash -z 0x310000 ../runs/detect/yolo11n_p3p4_head_320_rebal_e80/weights/best_split40.espdl
+
+4. Delete the build files, for example after changing the libraries
+    pio run -t clean
+
+NOTES
+- The Arduino libraries (64 KB data cache) are in arduino-libs-64k/esp32s3-libs.
+  platformio.ini uses them through a relative path, so keep them there.
+- The first build on a computer needs internet access to download PlatformIO's
+  other packages.
+- If the upload cannot connect, hold BOOT, press and release RESET, release
+  BOOT, then upload again. Press RESET when it finishes.
+- This USB port ignores the baud rate, so changing it does not change the speed.
