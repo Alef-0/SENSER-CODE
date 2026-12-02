@@ -1,4 +1,4 @@
-"""Side-by-side 720p webcam + drag-and-drop GUI for on-demand ESP32-S3 INT8 head detection."""
+"""Side-by-side 720p webcam + drag-and-drop GUI for ESP32-S3 or simulated head detection."""
 
 from __future__ import annotations
 
@@ -71,6 +71,8 @@ MERGE_IOS_THR = 0.65
 JPEG_QUALITIES = (90, 80, 70, 60, 50)  # 'F' uses the first one whose JPEG fits on the board.
 SNAPSHOT_MIN_SIDE = 1000  # Saved images are enlarged to at least this size so the labels stay readable.
 INFO_BAR_H = 52
+DEFAULT_SIM_MODEL = PROJECT_ROOT / "runs/detect/yolo11n_p3p4_head_320_rebal_e80/weights/best.pt"
+DEFAULT_SIM_IMGSZ = 320
 
 # Light theme; every status color has at least 4.5:1 contrast on WINDOW_BG.
 WINDOW_BG, TEXT = "#f4f6f9", "#1f2933"
@@ -107,6 +109,8 @@ class BoardTileClient:
     """
 
     max_retries = 2  # Per request; 0 reports every failure.
+    is_simulated = False
+    backend_label = "ESP32-S3"
 
     def __init__(self, port: str, timeout: float = 45.0) -> None:
         self.port, self.timeout = port, timeout
@@ -262,6 +266,105 @@ class BoardTileClient:
         if not reply.get("ok"):
             self._raise_board_error(f"ESP32-S3 inference error: {reply}")
         return reply
+
+
+class SimulatedTileClient:
+    """Local Ultralytics model adapter matching BoardTileClient when no ESP32-S3 board is connected."""
+
+    is_simulated = True
+
+    def __init__(self, model_path: Path, imgsz: int | None = None, device: str = "auto") -> None:
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Simulation model not found: {model_path}")
+        import torch
+        from esp32s3_sim.backends import UltralyticsRunner
+
+        self.model_path = model_path
+        self.retries = 0
+        self._th_meta = load_weights_thresholds(model_path) or {}
+        self.imgsz = int(imgsz or self._th_meta.get("imgsz", DEFAULT_SIM_IMGSZ))
+        if device == "auto":
+            self.device = "0" if torch.cuda.is_available() else "cpu"
+        else:
+            self.device = device
+        self.device_name = "CPU" if self.device.lower() == "cpu" else "CUDA"
+        self.backend_label = f"Sim ({self.device_name})"
+        self._runner = UltralyticsRunner(model_path, imgsz=self.imgsz, conf=0.10, device=self.device)
+        # Warm up once at startup so the first live frame does not stall on kernel init.
+        self._runner.predict([np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)], conf=0.10, iou=0.45)
+
+    def info(self) -> dict:
+        """Return board-compatible model metadata for the local simulation."""
+        return {
+            "ok": True,
+            "simulated": True,
+            "model": self.model_path.name,
+            "device": self.device_name,
+            "imgsz": self.imgsz,
+            "default_conf": float(self._th_meta.get("conf", 0.34)),
+            "default_iou": float(self._th_meta.get("iou", MATCH_IOU)),
+            "default_trigger_conf": float(self._th_meta.get("trigger_conf", 0.10)),
+        }
+
+    def run_tiles_bgr(
+        self, tiles_bgr: list[np.ndarray], conf: float, iou: float, max_det: int = MAX_DETECTIONS
+    ) -> tuple[list[np.ndarray], list[np.ndarray], float]:
+        """Run one or more pre-letterboxed BGR tiles in a single batch and return (boxes, scores, inf_ms)."""
+        if not tiles_bgr:
+            return [], [], 0.0
+        t0 = time.perf_counter()
+        results = self._runner.predict(tiles_bgr, conf=float(conf), iou=float(iou), max_det=int(max_det))
+        boxes_out: list[np.ndarray] = []
+        scores_out: list[np.ndarray] = []
+        for res in results:
+            b = res.boxes
+            if b is None or len(b) == 0:
+                boxes_out.append(np.zeros((0, 4), dtype=np.float32))
+                scores_out.append(np.zeros((0,), dtype=np.float32))
+            else:
+                boxes_out.append(b.xyxy.cpu().numpy().astype(np.float32))
+                scores_out.append(b.conf.cpu().numpy().astype(np.float32))
+        return boxes_out, scores_out, (time.perf_counter() - t0) * 1000.0
+
+    def run_tile(self, tile_rgb: np.ndarray, conf: float, iou: float, mode: int, max_det: int = MAX_DETECTIONS) -> dict:
+        """Run one square RGB888 tile through the local model (drop-in for BoardTileClient.run_tile)."""
+        tile_bgr = cv2.cvtColor(tile_rgb, cv2.COLOR_RGB2BGR)
+        boxes_list, scores_list, inf_ms = self.run_tiles_bgr([tile_bgr], conf=conf, iou=iou, max_det=max_det)
+        boxes = [
+            [float(x1), float(y1), float(x2), float(y2), float(sc)]
+            for (x1, y1, x2, y2), sc in zip(boxes_list[0].tolist(), scores_list[0].tolist())
+        ]
+        return {"ok": True, "pre_ms": 0.0, "inf_ms": inf_ms, "dec_ms": 0.0, "boxes": boxes}
+
+    def close(self) -> None:
+        """No-op to match BoardTileClient.close()."""
+
+
+def try_connect_board(port: str, timeout: float) -> tuple[BoardTileClient | None, dict | None, str]:
+    """Probe the ESP32-S3 port briefly; return (client, info, '') on success or (None, None, reason)."""
+    probe_timeout = min(2.0, timeout)
+    try:
+        client = BoardTileClient(port, timeout=probe_timeout)
+    except Exception as exc:
+        return None, None, str(exc)
+
+    info: dict | None = None
+    last_err = "no response to 'I' command"
+    for _ in range(3):
+        try:
+            info = client.info()
+            if info and info.get("ok"):
+                client.timeout = timeout
+                client.ser.timeout = timeout
+                client.ser.write_timeout = timeout
+                return client, info, ""
+            last_err = f"invalid info reply: {info}"
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(0.3)
+
+    client.close()
+    return None, None, last_err
 
 
 def shrink_to_fit(frame_bgr: np.ndarray, max_pixels: int) -> np.ndarray:
@@ -461,38 +564,83 @@ def plan_zoom_windows(
 
 
 def infer_frame_guided_roi(
-    client: BoardTileClient, frame_bgr: np.ndarray, imgsz: int, cfg: InferConfig, source_label: str = "Webcam"
+    client: BoardTileClient | SimulatedTileClient,
+    frame_bgr: np.ndarray,
+    imgsz: int,
+    cfg: InferConfig,
+    source_label: str = "Webcam",
 ) -> dict:
-    """Run the same passes with one raw tile upload each ('R'); slower, for firmware without 'F'."""
+    """Run overview + proportional guided-ROI zoom passes via batched local simulation or raw USB tiles."""
     t_start = time.perf_counter()
     h, w = frame_bgr.shape[:2]
-    pre_ms = inf_ms = dec_ms = 0.0  # Accumulated on-device ESP32-S3 timings across all passes.
+    pre_ms = inf_ms = dec_ms = 0.0  # Accumulated timings across all passes.
     tiles_meta: list[list[int]] = []
 
-    def detect_window(win: TileWindow, conf_thr: float) -> tuple[np.ndarray, np.ndarray]:
+    def detect_windows(wins: list[TileWindow], conf_thr: float) -> list[tuple[np.ndarray, np.ndarray]]:
         nonlocal pre_ms, inf_ms, dec_ms
-        tiles_meta.append([win.x1, win.y1, win.x2, win.y2, 1 if win.is_overview else 0])
-        crop = frame_bgr[win.y1 : win.y2, win.x1 : win.x2]
-        lb_bgr, scale, pad_x, pad_y = letterbox_bgr(crop, target_size=imgsz)
-        lb_rgb = cv2.cvtColor(lb_bgr, cv2.COLOR_BGR2RGB)
-        res = client.run_tile(lb_rgb, conf=conf_thr, iou=cfg.iou, mode=cfg.runtime_mode)
-        pre_ms += float(res.get("pre_ms", 0.0))
-        inf_ms += float(res.get("inf_ms", 0.0))
-        dec_ms += float(res.get("dec_ms", 0.0))
+        if not wins:
+            return []
+        for win in wins:
+            tiles_meta.append([win.x1, win.y1, win.x2, win.y2, 1 if win.is_overview else 0])
 
-        raw_boxes = res.get("boxes", [])
-        if not raw_boxes:
-            return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
-        arr = np.asarray(raw_boxes, dtype=np.float32)
-        mapped = unletterbox_xyxy(arr[:, :4], scale, pad_x, pad_y, win.x2 - win.x1, win.y2 - win.y1, win.x1, win.y1)
-        scores = arr[:, 4]
-        if not win.is_overview:
-            cls_zeros = np.zeros((len(scores),), dtype=np.int32)
-            mapped, scores, _ = filter_internal_seam_fragments(mapped, scores, cls_zeros, win, w, h)
-        return mapped, scores
+        if isinstance(client, SimulatedTileClient):
+            t_pre = time.perf_counter()
+            tiles_bgr: list[np.ndarray] = []
+            geom: list[tuple[TileWindow, float, int, int]] = []
+            for win in wins:
+                crop = frame_bgr[win.y1 : win.y2, win.x1 : win.x2]
+                lb_bgr, scale, pad_x, pad_y = letterbox_bgr(crop, target_size=imgsz)
+                tiles_bgr.append(lb_bgr)
+                geom.append((win, scale, pad_x, pad_y))
+            pre_ms += (time.perf_counter() - t_pre) * 1000.0
+
+            raw_boxes_list, raw_scores_list, batch_inf_ms = client.run_tiles_bgr(
+                tiles_bgr, conf=conf_thr, iou=cfg.iou, max_det=MAX_DETECTIONS
+            )
+            inf_ms += batch_inf_ms
+
+            t_dec = time.perf_counter()
+            out: list[tuple[np.ndarray, np.ndarray]] = []
+            for (win, scale, pad_x, pad_y), raw_boxes, raw_scores in zip(geom, raw_boxes_list, raw_scores_list):
+                if len(raw_scores) == 0:
+                    out.append((np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)))
+                    continue
+                mapped = unletterbox_xyxy(
+                    raw_boxes, scale, pad_x, pad_y, win.x2 - win.x1, win.y2 - win.y1, win.x1, win.y1
+                )
+                scores = raw_scores
+                if not win.is_overview:
+                    cls_zeros = np.zeros((len(scores),), dtype=np.int32)
+                    mapped, scores, _ = filter_internal_seam_fragments(mapped, scores, cls_zeros, win, w, h)
+                out.append((mapped, scores))
+            dec_ms += (time.perf_counter() - t_dec) * 1000.0
+            return out
+
+        out = []
+        for win in wins:
+            crop = frame_bgr[win.y1 : win.y2, win.x1 : win.x2]
+            lb_bgr, scale, pad_x, pad_y = letterbox_bgr(crop, target_size=imgsz)
+            lb_rgb = cv2.cvtColor(lb_bgr, cv2.COLOR_BGR2RGB)
+            res = client.run_tile(lb_rgb, conf=conf_thr, iou=cfg.iou, mode=cfg.runtime_mode)
+            pre_ms += float(res.get("pre_ms", 0.0))
+            inf_ms += float(res.get("inf_ms", 0.0))
+            dec_ms += float(res.get("dec_ms", 0.0))
+
+            raw_boxes = res.get("boxes", [])
+            if not raw_boxes:
+                out.append((np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)))
+                continue
+            arr = np.asarray(raw_boxes, dtype=np.float32)
+            mapped = unletterbox_xyxy(arr[:, :4], scale, pad_x, pad_y, win.x2 - win.x1, win.y2 - win.y1, win.x1, win.y1)
+            scores = arr[:, 4]
+            if not win.is_overview:
+                cls_zeros = np.zeros((len(scores),), dtype=np.int32)
+                mapped, scores, _ = filter_internal_seam_fragments(mapped, scores, cls_zeros, win, w, h)
+            out.append((mapped, scores))
+        return out
 
     overview = TileWindow(0, 0, w, h, is_overview=True)
-    ov_boxes, ov_scores = detect_window(overview, min(cfg.conf, cfg.trigger_conf))
+    ov_boxes, ov_scores = detect_windows([overview], min(cfg.conf, cfg.trigger_conf))[0]
     zooms = plan_zoom_windows(ov_boxes, ov_scores, w, h, imgsz, cfg.max_tiles, cfg.unlimited_zooms)
 
     all_boxes: list[np.ndarray] = []
@@ -503,12 +651,12 @@ def infer_frame_guided_roi(
             all_boxes.append(ov_boxes[keep])
             all_scores.append(ov_scores[keep])
 
-    for win in zooms:
-        z_boxes, z_scores = detect_window(win, cfg.conf)
+    for z_boxes, z_scores in detect_windows(zooms, cfg.conf):
         if len(z_scores) > 0:
             all_boxes.append(z_boxes)
             all_scores.append(z_scores)
 
+    t_merge = time.perf_counter()
     final_boxes: list[list[float]] = []
     if all_boxes:
         cat_boxes = np.concatenate(all_boxes, axis=0)
@@ -520,14 +668,30 @@ def infer_frame_guided_roi(
         for idx in kept.tolist():
             x1, y1, x2, y2 = cat_boxes[idx].tolist()
             final_boxes.append([round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1), round(float(cat_scores[idx]), 4)])
+    if isinstance(client, SimulatedTileClient):
+        dec_ms += (time.perf_counter() - t_merge) * 1000.0
 
     wall_ms = (time.perf_counter() - t_start) * 1000.0
     timings = {"pre_ms": pre_ms, "inf_ms": inf_ms, "dec_ms": dec_ms}
-    return build_meta(source_label, w, h, tiles_meta, final_boxes, timings, wall_ms, cfg)
+    meta = build_meta(source_label, w, h, tiles_meta, final_boxes, timings, wall_ms, cfg)
+    if isinstance(client, SimulatedTileClient):
+        meta |= {"simulated": True, "device": client.device_name, "model": client.model_path.name}
+    return meta
 
 
 def info_lines(meta: dict) -> str:
     """Return the two lines of result details shown above the image."""
+    passes_str = f"{meta['passes']} (unlimited)" if meta.get("unlimited_zooms") else f"{meta['passes']}/{meta['max_tiles'] + 1}"
+    if meta.get("simulated"):
+        fps = 1000.0 / max(1e-3, meta["total_ms"])
+        sim_tag = f"Sim ({meta.get('device', 'PC')}, {meta.get('model', 'model')})"
+        return (
+            f"Heads: {len(meta['boxes'])}  |  {meta['width']}x{meta['height']}  |  "
+            f"Passes: {passes_str}  |  Conf: {meta['conf']:.3f}  |  {sim_tag}\n"
+            f"Total: {meta['total_ms']:.1f} ms ({fps:.1f} FPS)  =  "
+            f"tile/prep {meta['pre_ms']:.1f} ms, model {meta['inf_ms']:.1f} ms, merge {meta['dec_ms']:.1f} ms"
+        )
+
     jpeg_part = size_part = ""
     retry_part = f"  |  Retries: {meta['retries']}" if meta.get("retries") else ""
     if "jpeg_bytes" in meta:
@@ -535,7 +699,6 @@ def info_lines(meta: dict) -> str:
         size_part = f" sent as a {meta['jpeg_bytes'] / 1024:.0f} KB JPEG"
         if meta["decoded_size"] != [meta["width"], meta["height"]]:
             size_part += f", shrunk to {meta['decoded_size'][0]}x{meta['decoded_size'][1]}"
-    passes_str = f"{meta['passes']} (unlimited)" if meta.get("unlimited_zooms") else f"{meta['passes']}/{meta['max_tiles'] + 1}"
     return (
         f"Heads: {len(meta['boxes'])}  |  {meta['width']}x{meta['height']}{size_part}  |  "
         f"Passes: {passes_str}  |  Conf: {meta['conf']:.3f}{retry_part}\n"
@@ -619,7 +782,8 @@ def render_snapshot(frame_bgr: np.ndarray, meta: dict, show_tiles: bool) -> QIma
 def save_snapshot(save_dir: Path, annotated: QImage, raw_bgr: np.ndarray, meta: dict) -> Path:
     """Save annotated PNG, raw JPG, and JSON metadata with a shared timestamp stem."""
     save_dir.mkdir(parents=True, exist_ok=True)
-    stem = datetime.now().strftime("esp32_infer_%Y%m%d_%H%M%S")
+    prefix = "sim_infer" if meta.get("simulated") else "esp32_infer"
+    stem = datetime.now().strftime(f"{prefix}_%Y%m%d_%H%M%S")
     png_path = save_dir / f"{stem}_boxes.png"
     if not annotated.save(str(png_path)):
         raise OSError(f"Could not write {png_path}")
@@ -739,19 +903,19 @@ def light_palette() -> QPalette:
 
 
 class InferSignals(QObject):
-    """Qt signals bridging the background ESP32-S3 inference thread to the GUI thread."""
+    """Qt signals bridging the background inference thread to the GUI thread."""
 
-    done = pyqtSignal(object, dict)
-    loaded = pyqtSignal(str)
-    failed = pyqtSignal(str)
+    done = pyqtSignal(object, dict, bool)
+    loaded = pyqtSignal(str, bool)
+    failed = pyqtSignal(str, bool)
 
 
 class ViewerWindow(QMainWindow):
-    """Main side-by-side window: live webcam + drop zone on left, ESP32-S3 result on right."""
+    """Main side-by-side window: live webcam + drop zone on left, detection result on right."""
 
     def __init__(
         self,
-        client: BoardTileClient,
+        client: BoardTileClient | SimulatedTileClient,
         imgsz: int,
         cfg: InferConfig,
         cap: cv2.VideoCapture | None,
@@ -759,15 +923,24 @@ class ViewerWindow(QMainWindow):
         max_jpeg_bytes: int,
         max_frame_pixels: int,
         board_proportional_zoom: bool = False,
+        live_default: bool = False,
     ) -> None:
         super().__init__()
         self.client, self.imgsz, self.cfg = client, imgsz, cfg
+        self.is_simulated = bool(getattr(client, "is_simulated", False))
+        self.backend_label = str(getattr(client, "backend_label", "ESP32-S3"))
         self.webcam = WebcamReader(cap) if cap is not None else None
         self.save_dir, self.max_jpeg_bytes = save_dir, max_jpeg_bytes  # 0 bytes means send raw tiles.
         self.max_frame_pixels = max_frame_pixels  # Larger images are shrunk before they are sent as JPEG.
         self.board_proportional_zoom = board_proportional_zoom
+        self.live_mode = bool(live_default and self.webcam is not None)
         self.busy = False
+        self._closing = False
         self.latest_frame: np.ndarray | None = None  # The webcam frame currently on screen.
+        self._last_inferred_frame: np.ndarray | None = None
+        self._pending_job: tuple[Callable[[], np.ndarray], str] | None = None
+        self._live_fps = 0.0
+        self._last_live_done_t: float | None = None
         self.result_frame: np.ndarray | None = None
         self.result_meta: dict | None = None
         self.seq = 0
@@ -775,9 +948,10 @@ class ViewerWindow(QMainWindow):
         self.signals = InferSignals()
         self.signals.done.connect(self._on_infer_done)
         self.signals.failed.connect(self._on_infer_failed)
-        self.signals.loaded.connect(lambda name: self._set_status(f"Inferring {name} on ESP32-S3...", INFO_COLOR))
+        self.signals.loaded.connect(self._on_infer_loaded)
 
-        self.setWindowTitle("ESP32-S3 Head Detector — Webcam (720p) & Drag-and-Drop")
+        title_prefix = f"Head Detector [{self.backend_label}]" if self.is_simulated else "ESP32-S3 Head Detector"
+        self.setWindowTitle(f"{title_prefix} — Webcam (720p) & Drag-and-Drop")
         self.resize(1520, 760)
         self.setAcceptDrops(True)
 
@@ -787,7 +961,7 @@ class ViewerWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_webcam)
         if self.webcam is not None:
-            self.timer.start(30)
+            self.timer.start(16)
 
     def _build_ui(self) -> None:
         """Assemble the side-by-side panels and bottom control bar."""
@@ -799,15 +973,17 @@ class ViewerWindow(QMainWindow):
         # Panel headers + canvases inside a horizontal splitter.
         splitter = QSplitter(Qt.Orientation.Horizontal)
         left_box, left_hdr = self._make_panel(
-            "Live Webcam (720p) — Press S to Infer  |  or Drag & Drop Any Image",
+            "Live Webcam (720p) — Press L for Live, S to Infer  |  or Drag & Drop Any Image",
             "Webcam unavailable.\n\nDrag & drop an image anywhere here\nor click 'Open Image...' below."
             if self.webcam is None
             else "Starting webcam...",
         )
-        right_box, right_hdr = self._make_panel(
-            "ESP32-S3 Detection Result",
-            "No inference yet.\n\nPress S to capture the 720p webcam frame\nor drag & drop an image onto this window.",
+        right_placeholder = (
+            "Starting real-time detection...\n\nDrop an image anytime to pause live mode\nand inspect a still photo."
+            if self.live_mode
+            else "No inference yet.\n\nPress L for live webcam, S for a single frame,\nor drag & drop an image onto this window."
         )
+        right_box, right_hdr = self._make_panel(f"{self.backend_label} Detection Result", right_placeholder)
         self.left_canvas: ImageCanvas = left_box.findChild(ImageCanvas)  # type: ignore[assignment]
         self.right_canvas: ImageCanvas = right_box.findChild(ImageCanvas)  # type: ignore[assignment]
         self.left_title, self.right_title = left_hdr, right_hdr
@@ -828,6 +1004,12 @@ class ViewerWindow(QMainWindow):
         ctrl = QHBoxLayout(bar)
         ctrl.setContentsMargins(10, 6, 10, 6)
         ctrl.setSpacing(10)
+
+        self.chk_live = QCheckBox("Live (L)")
+        self.chk_live.setChecked(self.live_mode)
+        self.chk_live.setEnabled(self.webcam is not None)
+        self.chk_live.toggled.connect(self._on_live_toggled)
+        ctrl.addWidget(self.chk_live)
 
         self.btn_infer = QPushButton("Infer Webcam (S)")
         self.btn_infer.setEnabled(self.webcam is not None)
@@ -872,7 +1054,10 @@ class ViewerWindow(QMainWindow):
 
         ctrl.addStretch(1)
         self.status_lbl = QLabel()
-        self._set_status("Ready — press S for webcam or drop an image")
+        if self.live_mode:
+            self._set_status(f"{self.backend_label}: waiting for webcam frame...", INFO_COLOR)
+        else:
+            self._set_status(f"{self.backend_label}: ready — press L for live, S for frame, or drop an image")
         ctrl.addWidget(self.status_lbl)
 
         layout.addWidget(bar)
@@ -894,6 +1079,7 @@ class ViewerWindow(QMainWindow):
 
     def _bind_shortcuts(self) -> None:
         """Bind global window keyboard shortcuts matching usb_viewer.py conventions."""
+        QShortcut(QKeySequence("L"), self, activated=self._toggle_live_shortcut)
         QShortcut(QKeySequence("S"), self, activated=self.infer_webcam)
         QShortcut(QKeySequence("T"), self, activated=self.chk_tiles.toggle)
         QShortcut(QKeySequence("W"), self, activated=self.save_last_result)
@@ -902,6 +1088,18 @@ class ViewerWindow(QMainWindow):
         QShortcut(QKeySequence("-"), self, activated=lambda: self._bump_conf(-0.025))
         QShortcut(QKeySequence("Q"), self, activated=self.close)
         QShortcut(QKeySequence("Escape"), self, activated=self.close)
+
+    def _toggle_live_shortcut(self) -> None:
+        if self.chk_live.isEnabled():
+            self.chk_live.toggle()
+
+    def _set_live_mode(self, enabled: bool) -> None:
+        """Update live mode state and keep the checkbox synchronized."""
+        target = bool(enabled and self.webcam is not None)
+        if self.chk_live.isChecked() != target:
+            self.chk_live.setChecked(target)
+        else:
+            self.live_mode = target
 
     def _bump_conf(self, delta: float) -> None:
         self.spin_conf.setValue(round(max(0.10, min(0.90, self.cfg.conf + delta)), 3))
@@ -912,30 +1110,52 @@ class ViewerWindow(QMainWindow):
         self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
 
     def _poll_webcam(self) -> None:
-        """Show the newest webcam frame, if there is one. Never waits for the webcam."""
+        """Show the newest webcam frame and kick off live inference when enabled."""
         frame = self.webcam.frame if self.webcam is not None else None
         if frame is not None and frame is not self.latest_frame:
             self.latest_frame = frame
             self.left_canvas.set_image(frame)
+        self._maybe_infer_live()
 
-    def _start_infer(self, load_frame: Callable[[], np.ndarray], source_label: str) -> None:
-        """Load a frame and run it on the ESP32-S3, both on a background thread."""
+    def _maybe_infer_live(self) -> None:
+        """Start the next live webcam inference if live mode is on and a fresh frame is ready."""
+        if self._closing or not self.live_mode or self.busy:
+            return
+        frame = self.latest_frame
+        if frame is None or frame is self._last_inferred_frame:
+            return
+        self._last_inferred_frame = frame
+        self._start_infer(lambda f=frame: f, "Webcam", is_live=True)
+
+    def _on_infer_loaded(self, name: str, is_live: bool) -> None:
+        if not self._closing and not is_live:
+            self._set_status(f"Inferring {name} on {self.backend_label}...", INFO_COLOR)
+
+    def _start_infer(self, load_frame: Callable[[], np.ndarray], source_label: str, is_live: bool = False) -> None:
+        """Load a frame and run inference on a background thread."""
+        if self._closing:
+            return
         if self.busy:
-            self._set_status("Busy: waiting for current ESP32-S3 inference...", WARN_COLOR)
+            if not is_live:
+                self._pending_job = (load_frame, source_label)
+                self._set_status(f"Queued {source_label} (finishing current frame)...", INFO_COLOR)
             return
         self.busy = True
-        self.btn_infer.setEnabled(False)
-        self.btn_open.setEnabled(False)
-        self._set_status(f"Loading {source_label}...", INFO_COLOR)
+        if not is_live:
+            self.btn_infer.setEnabled(False)
+            self.btn_open.setEnabled(False)
+            self._set_status(f"Loading {source_label}...", INFO_COLOR)
         job_cfg = replace(self.cfg)  # A copy, so changing the controls does not affect a running job.
 
         def worker() -> None:
             try:
                 frame = load_frame()
-                self.signals.loaded.emit(source_label)
+                self.signals.loaded.emit(source_label, is_live)
                 retries_before = self.client.retries
-                use_jpeg = self.max_jpeg_bytes > 0 and (
-                    self.board_proportional_zoom or (not job_cfg.unlimited_zooms and job_cfg.max_tiles == 0)
+                use_jpeg = (
+                    isinstance(self.client, BoardTileClient)
+                    and self.max_jpeg_bytes > 0
+                    and (self.board_proportional_zoom or (not job_cfg.unlimited_zooms and job_cfg.max_tiles == 0))
                 )
                 if use_jpeg:
                     meta = infer_frame_jpeg(
@@ -944,22 +1164,26 @@ class ViewerWindow(QMainWindow):
                 else:
                     meta = infer_frame_guided_roi(self.client, frame, self.imgsz, job_cfg, source_label)
                 meta["retries"] = self.client.retries - retries_before
-                self.signals.done.emit(frame, meta)
+                self.signals.done.emit(frame, meta, is_live)
             except Exception as exc:
-                self.signals.failed.emit(str(exc))
+                self.signals.failed.emit(str(exc), is_live)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def infer_webcam(self) -> None:
-        """Send the webcam frame currently on screen to the ESP32-S3."""
+        """Pause live mode (if active) and run a single inference on the current webcam frame."""
         frame = self.latest_frame
         if frame is None:
             self._set_status("No webcam frame available — drop an image instead", WARN_COLOR)
             return
-        self._start_infer(lambda: frame, "Webcam")
+        if self.live_mode:
+            self._set_live_mode(False)
+        self._start_infer(lambda f=frame: f, "Webcam", is_live=False)
 
     def infer_image_path(self, path: Path) -> None:
-        """Send an image file to the ESP32-S3."""
+        """Pause live mode (if active) and run inference on an image file."""
+        if self.live_mode:
+            self._set_live_mode(False)
 
         def load() -> np.ndarray:
             img = cv2.imread(str(path), cv2.IMREAD_COLOR)
@@ -967,18 +1191,23 @@ class ViewerWindow(QMainWindow):
                 raise ValueError(f"Could not read image: {path.name}")
             return img
 
-        self._start_infer(load, path.name)
+        self._start_infer(load, path.name, is_live=False)
 
     def open_image_dialog(self) -> None:
-        """Open a file chooser to pick an image for ESP32-S3 inference."""
+        """Open a file chooser to pick an image for inference."""
         fname, _ = QFileDialog.getOpenFileName(
-            self, "Select Image for ESP32-S3 Inference", str(PROJECT_ROOT), "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)"
+            self,
+            f"Select Image for {self.backend_label} Inference",
+            str(PROJECT_ROOT),
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
         )
         if fname:
             self.infer_image_path(Path(fname))
 
-    def _on_infer_done(self, frame_bgr: np.ndarray, meta: dict) -> None:
-        """Render the finished ESP32-S3 detection result on the right panel."""
+    def _on_infer_done(self, frame_bgr: np.ndarray, meta: dict, is_live: bool) -> None:
+        """Render the finished detection result on the right panel and schedule the next live frame."""
+        if self._closing:
+            return
         self.busy = False
         self.btn_infer.setEnabled(self.webcam is not None)
         self.btn_open.setEnabled(True)
@@ -989,24 +1218,74 @@ class ViewerWindow(QMainWindow):
 
         self.right_canvas.set_image(frame_bgr, meta)
         self.info_lbl.setText(info_lines(meta))
-        self.right_title.setText(
-            f"ESP32-S3 Result #{self.seq} — {meta['source']} ({len(meta['boxes'])} heads, {meta['total_ms'] / 1000:.2f}s)"
-        )
-        self._set_status(
-            f"Done: {len(meta['boxes'])} heads in {meta['total_ms'] / 1000:.2f}s (ESP {meta['esp_ms'] / 1000:.2f}s)"
-        )
-        print(
-            f"#{self.seq} [{meta['source']}] heads={len(meta['boxes']):2d} passes={meta['passes']} "
-            f"total={meta['total_ms'] / 1000:.2f}s (esp={meta['esp_ms'] / 1000:.2f}s usb+tile={meta['usb_ms'] / 1000:.2f}s)"
-        )
 
-    def _on_infer_failed(self, err: str) -> None:
+        n_heads = len(meta["boxes"])
+        if is_live:
+            now = time.perf_counter()
+            if self._last_live_done_t is not None:
+                inst_fps = 1.0 / max(1e-3, now - self._last_live_done_t)
+                self._live_fps = inst_fps if self._live_fps == 0.0 else (0.75 * self._live_fps + 0.25 * inst_fps)
+            self._last_live_done_t = now
+            fps_disp = self._live_fps if self._live_fps > 0.0 else (1000.0 / max(1e-3, meta["total_ms"]))
+            self.right_title.setText(
+                f"{self.backend_label} Live — {n_heads} heads ({meta['total_ms']:.0f} ms, {fps_disp:.1f} FPS)"
+            )
+            self._set_status(f"Live [{self.backend_label}]: {n_heads} heads @ {fps_disp:.1f} FPS")
+        elif meta.get("simulated"):
+            fps = 1000.0 / max(1e-3, meta["total_ms"])
+            self.right_title.setText(
+                f"{self.backend_label} Result #{self.seq} — {meta['source']} ({n_heads} heads, {meta['total_ms']:.1f} ms)"
+            )
+            self._set_status(f"Done [{self.backend_label}]: {n_heads} heads in {meta['total_ms']:.1f} ms ({fps:.1f} FPS)")
+            print(
+                f"#{self.seq} [{self.backend_label} | {meta['source']}] heads={n_heads:2d} passes={meta['passes']} "
+                f"total={meta['total_ms']:.1f}ms (prep={meta['pre_ms']:.1f}ms model={meta['inf_ms']:.1f}ms merge={meta['dec_ms']:.1f}ms)"
+            )
+        else:
+            self.right_title.setText(
+                f"ESP32-S3 Result #{self.seq} — {meta['source']} ({n_heads} heads, {meta['total_ms'] / 1000:.2f}s)"
+            )
+            self._set_status(
+                f"Done: {n_heads} heads in {meta['total_ms'] / 1000:.2f}s (ESP {meta['esp_ms'] / 1000:.2f}s)"
+            )
+            print(
+                f"#{self.seq} [{meta['source']}] heads={n_heads:2d} passes={meta['passes']} "
+                f"total={meta['total_ms'] / 1000:.2f}s (esp={meta['esp_ms'] / 1000:.2f}s usb+tile={meta['usb_ms'] / 1000:.2f}s)"
+            )
+
+        if self._pending_job is not None:
+            load_fn, label = self._pending_job
+            self._pending_job = None
+            self._start_infer(load_fn, label, is_live=False)
+        elif self.live_mode:
+            QTimer.singleShot(0, self._maybe_infer_live)
+
+    def _on_infer_failed(self, err: str, is_live: bool) -> None:
         """Handle inference errors without crashing the GUI."""
+        if self._closing:
+            return
         self.busy = False
         self.btn_infer.setEnabled(self.webcam is not None)
         self.btn_open.setEnabled(True)
+        if is_live:
+            self._set_live_mode(False)
         self._set_status(f"ERR: {err}", ERR_COLOR)
-        print(f"ESP32-S3 inference error: {err}", file=sys.stderr)
+        print(f"{self.backend_label} inference error: {err}", file=sys.stderr)
+        if self._pending_job is not None:
+            load_fn, label = self._pending_job
+            self._pending_job = None
+            self._start_infer(load_fn, label, is_live=False)
+
+    def _on_live_toggled(self, checked: bool) -> None:
+        self.live_mode = bool(checked and self.webcam is not None)
+        self._last_live_done_t = None
+        self._live_fps = 0.0
+        if self.live_mode:
+            self._last_inferred_frame = None
+            self._set_status(f"Live [{self.backend_label}] active", INFO_COLOR)
+            self._maybe_infer_live()
+        else:
+            self._set_status("Live paused — press L to resume, S for frame, or drop an image", TEXT)
 
     def _on_tiles_toggled(self, checked: bool) -> None:
         self.cfg.show_tiles = bool(checked)
@@ -1066,6 +1345,8 @@ class ViewerWindow(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        self.live_mode = False
         self.timer.stop()
         if self.webcam is not None:
             self.webcam.close()
@@ -1075,8 +1356,13 @@ class ViewerWindow(QMainWindow):
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
-    p = argparse.ArgumentParser(description="720p webcam + drag-and-drop GUI for ESP32-S3 INT8 head detection.")
+    p = argparse.ArgumentParser(description="720p webcam + drag-and-drop GUI for ESP32-S3 or simulated head detection.")
     p.add_argument("--port", type=str, default="/dev/ttyACM0", help="ESP32-S3 native USB CDC device.")
+    p.add_argument("--simulate", action="store_true", help="Run local model simulation even if an ESP32-S3 board is connected.")
+    p.add_argument("--model", type=Path, default=DEFAULT_SIM_MODEL, help="Local .pt model path for simulation fallback.")
+    p.add_argument("--device", type=str, default="auto", help="Simulation device: 'auto' (CUDA if available), 'cpu', or '0'.")
+    p.add_argument("--live", action="store_true", help="Auto-start continuous live webcam inference on startup.")
+    p.add_argument("--no-live", action="store_true", help="Keep simulation on-demand instead of auto-starting live mode.")
     p.add_argument("--camera", type=str, default="0", help="Webcam index (e.g. 0) or device path (e.g. /dev/video0).")
     p.add_argument("--no-camera", action="store_true", help="Start without opening a webcam (drag-and-drop / Open Image only).")
     p.add_argument("--width", type=int, default=1280, help="Requested webcam width (default: 1280).")
@@ -1096,7 +1382,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Connect to the ESP32-S3, open the optional 720p webcam, and launch the PyQt6 GUI."""
+    """Connect to the ESP32-S3 (or fall back to local simulation), open the webcam, and launch the GUI."""
     args = parse_args()
     th_meta = load_weights_thresholds(args.thresholds) if args.thresholds else None
     if th_meta:
@@ -1112,19 +1398,19 @@ def main() -> None:
     )
     eff_iou = args.iou if args.iou is not None else (float(th_meta["iou"]) if th_meta and "iou" in th_meta else None)
 
-    client = BoardTileClient(args.port, timeout=args.timeout)
-    info = None
-    for _ in range(8):
-        try:
-            info = client.info()
-            break
-        except Exception:
-            time.sleep(0.5)
-    if not info or not info.get("ok"):
-        client.close()
-        raise RuntimeError(f"ESP32-S3 init check failed: {info}")
+    client: BoardTileClient | SimulatedTileClient | None = None
+    info: dict | None = None
+    if not args.simulate:
+        client, info, err = try_connect_board(args.port, timeout=args.timeout)
+        if client is None:
+            print(f"ESP32-S3 board not detected on {args.port} ({err}); falling back to local model simulation.")
 
-    imgsz = int(info["imgsz"])  # Square INT8 model input side (e.g. 320).
+    if client is None or info is None:
+        sim_imgsz = int(th_meta["imgsz"]) if th_meta and "imgsz" in th_meta else None
+        client = SimulatedTileClient(args.model, imgsz=sim_imgsz, device=args.device)
+        info = client.info()
+
+    imgsz = int(info["imgsz"])  # Square model input side (e.g. 320).
     cfg = InferConfig(
         conf=eff_conf if eff_conf is not None else float(info.get("default_conf", 0.40)),
         iou=eff_iou if eff_iou is not None else float(info.get("default_iou", MATCH_IOU)),
@@ -1134,18 +1420,35 @@ def main() -> None:
         runtime_mode=args.mode,
         show_tiles=not args.hide_tiles,
     )
-    print(
-        f"Connected to ESP32-S3: imgsz={imgsz} conf={cfg.conf:.3f} trigger={cfg.trigger_conf:.3f} "
-        f"iou={cfg.iou:.3f} free_psram={info['free_psram'] / 1048576:.2f}MiB"
-    )
 
-    # The board's JPEG buffers are only allocated when its own camera starts.
-    max_jpeg_bytes = int(info.get("max_upload_jpeg", 0)) if info.get("cam_ok") else 0
-    if not max_jpeg_bytes:
-        reason = "its camera did not start" if "max_upload_jpeg" in info else "its firmware is too old (update with usb_viewer.py --flash-firmware --flash-only --thresholds <weights folder>)"
-        print(f"Warning: the board cannot receive JPEGs because {reason}. Sending raw tiles, about 0.65 s slower per pass.")
-    if args.raw_tiles:
+    if client.is_simulated:
+        print(
+            f"Running local simulation ({client.backend_label}, {args.model.name}): "
+            f"imgsz={imgsz} conf={cfg.conf:.3f} trigger={cfg.trigger_conf:.3f} iou={cfg.iou:.3f}"
+        )
         max_jpeg_bytes = 0
+        board_proportional_zoom = False
+        max_frame_pixels = 0
+    else:
+        print(
+            f"Connected to ESP32-S3: imgsz={imgsz} conf={cfg.conf:.3f} trigger={cfg.trigger_conf:.3f} "
+            f"iou={cfg.iou:.3f} free_psram={info['free_psram'] / 1048576:.2f}MiB"
+        )
+        # The board's JPEG buffers are only allocated when its own camera starts.
+        max_jpeg_bytes = int(info.get("max_upload_jpeg", 0)) if info.get("cam_ok") else 0
+        if not max_jpeg_bytes:
+            reason = (
+                "its camera did not start"
+                if "max_upload_jpeg" in info
+                else "its firmware is too old (update with usb_viewer.py --flash-firmware --flash-only --thresholds <weights folder>)"
+            )
+            print(f"Warning: the board cannot receive JPEGs because {reason}. Sending raw tiles, about 0.65 s slower per pass.")
+        if args.raw_tiles:
+            max_jpeg_bytes = 0
+        board_proportional_zoom = bool(info.get("proportional_zoom", False))
+        if max_jpeg_bytes and not board_proportional_zoom:
+            print("Warning: the board's firmware does not have this app's zoom planner. Sending raw tiles, about 0.65 s slower per pass.")
+        max_frame_pixels = int(info.get("max_frame_pixels", 0))
 
     cap = None if args.no_camera else open_webcam(args.camera, args.width, args.height)
     if cap is not None:
@@ -1155,14 +1458,13 @@ def main() -> None:
     elif not args.no_camera:
         print(f"Warning: could not open webcam {args.camera!r}; drag-and-drop / Open Image still available.")
 
+    live_default = bool((client.is_simulated and not args.no_live) or args.live)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # Unlike some desktop styles, Fusion uses every color in the palette.
     app.setPalette(light_palette())
-    board_proportional_zoom = bool(info.get("proportional_zoom", False))
-    if max_jpeg_bytes and not board_proportional_zoom:
-        print("Warning: the board's firmware does not have this app's zoom planner. Sending raw tiles, about 0.65 s slower per pass.")
-    max_frame_pixels = int(info.get("max_frame_pixels", 0))
-    win = ViewerWindow(client, imgsz, cfg, cap, args.save_dir, max_jpeg_bytes, max_frame_pixels, board_proportional_zoom)
+    win = ViewerWindow(
+        client, imgsz, cfg, cap, args.save_dir, max_jpeg_bytes, max_frame_pixels, board_proportional_zoom, live_default
+    )
     win.show()
     sys.exit(app.exec())
 
