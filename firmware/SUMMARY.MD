@@ -4,7 +4,7 @@ PlatformIO Arduino/ESP-DL 3.3.11 firmware, offline dataset benchmark client, and
 
 ## Files
 
-- `platformio.ini`: PlatformIO config (`esp32-s3-usb`, `espressif32`, `arduino`, 16 MB QIO Flash, 8 MB OPI PSRAM, USB CDC enabled).
+- `platformio.ini`: PlatformIO config (`esp32-s3-usb` default env + `bme280-test` standalone BME280 test env using `Adafruit BME280 Library` + `i2c-diag` I2C wiring diagnostic env + `continuity` GPIO continuity tester env; `espressif32`, `arduino`, 16 MB QIO Flash, 8 MB OPI PSRAM, USB CDC enabled).
 - `partitions_16mb.csv`: Custom 16 MB partition layout (`3 MiB` `app0` + `12.875 MiB` `model` data partition at `0x310000`).
 - `instructions.txt`: PlatformIO commands to build and flash the firmware, and the `esptool` command to flash the model.
 - `arduino-libs-64k/esp32s3-libs/`: Prebuilt Arduino libraries with the 64 KB data cache, used by `platformio.ini`. Not in git, so a fresh clone does not have them: see step 0 of `instructions.txt`. These are generated files, so do not edit them.
