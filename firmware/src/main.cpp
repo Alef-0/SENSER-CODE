@@ -1,5 +1,5 @@
-// Publisher firmware: captures SXGA JPEG from OV2640, runs ESP-DL head detection,
-// reads BME280 environmental sensor, and publishes /Image and /JSON to an ngrok API server.
+// Publisher firmware: publishes BME280 sensor JSON (/Sensor) every 5s and
+// OV2640 SXGA JPEG (/Image) + ESP-DL head-detection JSON (/Camera) every 30s.
 #include <Arduino.h>
 
 // Avoid global typedef collision: both esp32-camera (C header) and Adafruit_Sensor define sensor_t.
@@ -25,13 +25,40 @@
 
 namespace {
 
-uint32_t g_frame_seq = 0;
-uint32_t g_last_cycle_start_ms = 0;
-bool g_first_cycle = true;
+uint32_t g_sensor_seq = 0;
+uint32_t g_camera_seq = 0;
+uint32_t g_last_sensor_ms = 0;
+uint32_t g_last_camera_ms = 0;
+bool g_first_sensor = true;
+bool g_first_camera = true;
 
-void run_publish_cycle() {
+void run_sensor_cycle() {
+    int64_t cycle_t = esp_timer_get_time();
+    const headcount::Bme280Reading sensor = headcount::read_bme280();
+    const float bme_ms = headcount::lap_ms(cycle_t);
+
+    ++g_sensor_seq;
+    headcount::set_status(headcount::Status::SENDING);
+    const headcount::SensorPublishResult pub = headcount::publish_sensor_json(sensor, g_sensor_seq, bme_ms);
+    const float total_ms = headcount::lap_ms(cycle_t);
+    headcount::end_request();
+
+    if (sensor.ok) {
+        Serial.printf(
+            "[SENSOR #%lu] T=%.2fC H=%.1f%% P=%.1fhPa (rst=%lu) | bme=%.0f up=%.0f(%d) total=%.0fms | SRAM=%u\n",
+            static_cast<unsigned long>(g_sensor_seq), sensor.temperature_c, sensor.humidity_pct, sensor.pressure_hpa,
+            static_cast<unsigned long>(sensor.chip_resets), bme_ms, pub.upload_ms, pub.http_code, total_ms,
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+    } else {
+        Serial.printf("[SENSOR #%lu] BME280=FAIL | bme=%.0f up=%.0f(%d) total=%.0fms | SRAM=%u\n",
+                      static_cast<unsigned long>(g_sensor_seq), bme_ms, pub.upload_ms, pub.http_code, total_ms,
+                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+    }
+}
+
+void run_camera_cycle() {
     if (!headcount::camera_ok() || headcount::model_error()) {
-        Serial.printf("[ERR] Not ready: cam_ok=%d model_err='%s'\n", headcount::camera_ok() ? 1 : 0,
+        Serial.printf("[ERR] Camera/model not ready: cam_ok=%d model_err='%s'\n", headcount::camera_ok() ? 1 : 0,
                       headcount::model_error() ? headcount::model_error() : "");
         return;
     }
@@ -55,37 +82,21 @@ void run_publish_cycle() {
         return;
     }
 
-    int64_t bme_t = esp_timer_get_time();
-    const headcount::Bme280Reading sensor = headcount::read_bme280();
-    const float bme_ms = headcount::lap_ms(bme_t);
-
-    ++g_frame_seq;
+    ++g_camera_seq;
     headcount::set_status(headcount::Status::SENDING);
-    const headcount::PublishResult pub = headcount::publish_frame_and_json(
-        res, sensor, g_frame_seq, headcount::jpeg_data(), headcount::jpeg_size(), bme_ms);
+    const headcount::CameraPublishResult pub =
+        headcount::publish_camera_and_json(res, g_camera_seq, headcount::jpeg_data(), headcount::jpeg_size());
     const float cycle_ms = headcount::lap_ms(cycle_t);
     headcount::end_request();
 
-    if (sensor.ok) {
-        Serial.printf(
-            "[#%lu] %dx%d %uB | heads=%u passes=%u | T=%.2fC H=%.1f%% P=%.1fhPa (rst=%lu) | "
-            "cap=%.0f dec=%.0f inf=%.0f bme=%.0f upImg=%.0f(%d) upJson=%.0f(%d) total=%.0fms | SRAM=%u\n",
-            static_cast<unsigned long>(g_frame_seq), res.width, res.height,
-            static_cast<unsigned>(headcount::jpeg_size()), static_cast<unsigned>(res.boxes.size()),
-            static_cast<unsigned>(res.tiles.size()), sensor.temperature_c, sensor.humidity_pct, sensor.pressure_hpa,
-            static_cast<unsigned long>(sensor.chip_resets), res.capture.wait_ms, res.jpeg_dec_ms, res.inf_ms, bme_ms,
-            pub.image_ms, pub.image_http, pub.json_ms, pub.json_http, cycle_ms,
-            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-    } else {
-        Serial.printf(
-            "[#%lu] %dx%d %uB | heads=%u passes=%u | BME280=FAIL | "
-            "cap=%.0f dec=%.0f inf=%.0f bme=%.0f upImg=%.0f(%d) upJson=%.0f(%d) total=%.0fms | SRAM=%u\n",
-            static_cast<unsigned long>(g_frame_seq), res.width, res.height,
-            static_cast<unsigned>(headcount::jpeg_size()), static_cast<unsigned>(res.boxes.size()),
-            static_cast<unsigned>(res.tiles.size()), res.capture.wait_ms, res.jpeg_dec_ms, res.inf_ms, bme_ms,
-            pub.image_ms, pub.image_http, pub.json_ms, pub.json_http, cycle_ms,
-            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-    }
+    Serial.printf(
+        "[CAMERA #%lu] %dx%d %uB | heads=%u passes=%u | cap=%.0f dec=%.0f inf=%.0f upImg=%.0f(%d) upCam=%.0f(%d) "
+        "total=%.0fms | SRAM=%u\n",
+        static_cast<unsigned long>(g_camera_seq), res.width, res.height,
+        static_cast<unsigned>(headcount::jpeg_size()), static_cast<unsigned>(res.boxes.size()),
+        static_cast<unsigned>(res.tiles.size()), res.capture.wait_ms, res.jpeg_dec_ms, res.inf_ms, pub.image_ms,
+        pub.image_http, pub.json_ms, pub.json_http, cycle_ms,
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
 }
 
 }  // namespace
@@ -123,12 +134,24 @@ void loop() {
     headcount::poll_serial_config();
     headcount::update_status_led();
 
-    const uint32_t now = millis();
-    if (g_first_cycle || (now - g_last_cycle_start_ms) >= headcount::publish_interval_ms()) {
-        g_first_cycle = false;
-        g_last_cycle_start_ms = now;
-        run_publish_cycle();
-    } else {
+    bool did_work = false;
+    const uint32_t now_sensor = millis();
+    if (g_first_sensor || (now_sensor - g_last_sensor_ms) >= headcount::sensor_interval_ms()) {
+        g_first_sensor = false;
+        g_last_sensor_ms = now_sensor;
+        run_sensor_cycle();
+        did_work = true;
+    }
+
+    const uint32_t now_camera = millis();
+    if (g_first_camera || (now_camera - g_last_camera_ms) >= headcount::camera_interval_ms()) {
+        g_first_camera = false;
+        g_last_camera_ms = now_camera;
+        run_camera_cycle();
+        did_work = true;
+    }
+
+    if (!did_work) {
         delay(20);
     }
 }

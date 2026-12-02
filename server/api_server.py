@@ -79,7 +79,7 @@ def render_boxes_on_jpeg(jpeg_bytes: bytes, boxes: list[Any]) -> bytes:
 
 
 class SharedState:
-    """Thread-safe in-memory store for the latest published JPEG and JSON."""
+    """Thread-safe in-memory store for the latest published JPEG, camera JSON, and sensor JSON."""
 
     def __init__(self, publisher_id: str, publisher_key: str) -> None:
         self.publisher_id = publisher_id
@@ -89,9 +89,17 @@ class SharedState:
         self.annotated_image_bytes: bytes | None = None
         self.image_seq = 0
         self.image_updated_at: float | None = None
-        self.json_bytes: bytes | None = None
-        self.json_seq = 0
-        self.json_updated_at: float | None = None
+        self.camera_payload: dict[str, Any] | None = None
+        self.camera_bytes: bytes | None = None
+        self.camera_seq = 0
+        self.camera_updated_at: float | None = None
+        self.sensor_payload: dict[str, Any] | None = None
+        self.sensor_bytes: bytes | None = None
+        self.sensor_seq = 0
+        self.sensor_updated_at: float | None = None
+        self.merged_json_bytes: bytes | None = None
+        self.merged_json_seq = 0
+        self.merged_json_updated_at: float | None = None
 
     def verify_publisher(self, pub_id: str | None, pub_key: str | None) -> bool:
         """Validate publisher identity and secret key in constant time."""
@@ -100,6 +108,30 @@ class SharedState:
         id_ok = hmac.compare_digest(pub_id, self.publisher_id)
         key_ok = hmac.compare_digest(pub_key, self.publisher_key)
         return id_ok and key_ok
+
+    def _rebuild_merged_locked(self, now: float) -> None:
+        """Build a backwards-compatible merged /JSON payload from latest camera and sensor data."""
+        merged: dict[str, Any] = {}
+        if self.camera_payload is not None:
+            merged.update(self.camera_payload)
+        if self.sensor_payload is not None:
+            if "sensor" in self.sensor_payload:
+                merged["sensor"] = self.sensor_payload["sensor"]
+            else:
+                merged["sensor"] = dict(self.sensor_payload)
+            if self.camera_payload is None:
+                for key in ("ok", "publisher_id", "uptime_ms", "wifi_rssi_dbm", "ip", "memory"):
+                    if key in self.sensor_payload:
+                        merged[key] = self.sensor_payload[key]
+            merged["sensor_seq"] = self.sensor_payload.get("sensor_seq", self.sensor_seq)
+            merged["sensor_received_at"] = self.sensor_payload.get("server_received_at")
+        if self.camera_payload is not None:
+            merged["camera_received_at"] = self.camera_payload.get("server_received_at")
+        self.merged_json_seq += 1
+        merged["server_seq"] = self.merged_json_seq
+        merged["server_received_at"] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+        self.merged_json_bytes = json.dumps(merged, separators=(",", ":")).encode("utf-8")
+        self.merged_json_updated_at = now
 
     def set_image(self, data: bytes) -> int:
         """Store the latest raw JPEG frame and return its sequence number."""
@@ -111,8 +143,8 @@ class SharedState:
             self.image_updated_at = time.time()
             return self.image_seq
 
-    def set_json(self, payload: dict[str, Any]) -> int:
-        """Store sanitized JSON and render its boxes onto the latest raw JPEG."""
+    def set_camera(self, payload: dict[str, Any]) -> int:
+        """Store sanitized camera JSON and render its boxes onto the latest raw JPEG."""
         with self._lock:
             raw_img = self.raw_image_bytes  # Snapshot raw JPEG to render outside the lock.
             img_seq = self.image_seq
@@ -120,16 +152,45 @@ class SharedState:
         rendered = render_boxes_on_jpeg(raw_img, boxes) if raw_img is not None and isinstance(boxes, list) else None
         now = time.time()
         with self._lock:
-            self.json_seq += 1
+            self.camera_seq += 1
             if rendered is not None and self.image_seq == img_seq:
                 self.annotated_image_bytes = rendered
                 self.image_updated_at = now
             enriched = dict(payload)
-            enriched["server_seq"] = self.json_seq
+            enriched["server_seq"] = self.camera_seq
             enriched["server_received_at"] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
-            self.json_bytes = json.dumps(enriched, separators=(",", ":")).encode("utf-8")
-            self.json_updated_at = now
-            return self.json_seq
+            self.camera_payload = enriched
+            self.camera_bytes = json.dumps(enriched, separators=(",", ":")).encode("utf-8")
+            self.camera_updated_at = now
+            self._rebuild_merged_locked(now)
+            return self.camera_seq
+
+    def set_sensor(self, payload: dict[str, Any]) -> int:
+        """Store sanitized sensor JSON and refresh the merged /JSON cache."""
+        now = time.time()
+        with self._lock:
+            self.sensor_seq += 1
+            enriched = dict(payload)
+            enriched["server_seq"] = self.sensor_seq
+            enriched["server_received_at"] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+            self.sensor_payload = enriched
+            self.sensor_bytes = json.dumps(enriched, separators=(",", ":")).encode("utf-8")
+            self.sensor_updated_at = now
+            self._rebuild_merged_locked(now)
+            return self.sensor_seq
+
+    def set_legacy_json(self, payload: dict[str, Any]) -> int:
+        """Accept legacy combined POST /JSON payloads and update camera and/or sensor stores."""
+        seq = 0
+        if "sensor" in payload:
+            sensor_part = {
+                k: v for k, v in payload.items() if k in ("ok", "publisher_id", "uptime_ms", "wifi_rssi_dbm", "ip", "sensor", "memory")
+            }
+            seq = self.set_sensor(sensor_part)
+        if any(k in payload for k in ("boxes", "image", "head_count", "frame_seq")) or "sensor" not in payload:
+            cam_part = {k: v for k, v in payload.items() if k != "sensor"}
+            seq = self.set_camera(cam_part)
+        return seq
 
     def get_image(self, raw: bool = False) -> tuple[bytes | None, int, float | None]:
         """Return (jpeg_bytes, seq, updated_at) for boxed (default) or raw image."""
@@ -137,10 +198,20 @@ class SharedState:
             img = self.raw_image_bytes if raw else self.annotated_image_bytes
             return img, self.image_seq, self.image_updated_at
 
-    def get_json(self) -> tuple[bytes | None, int, float | None]:
-        """Return (json_bytes, seq, updated_at)."""
+    def get_camera(self) -> tuple[bytes | None, int, float | None]:
+        """Return (camera_json_bytes, seq, updated_at)."""
         with self._lock:
-            return self.json_bytes, self.json_seq, self.json_updated_at
+            return self.camera_bytes, self.camera_seq, self.camera_updated_at
+
+    def get_sensor(self) -> tuple[bytes | None, int, float | None]:
+        """Return (sensor_json_bytes, seq, updated_at)."""
+        with self._lock:
+            return self.sensor_bytes, self.sensor_seq, self.sensor_updated_at
+
+    def get_json(self) -> tuple[bytes | None, int, float | None]:
+        """Return backwards-compatible merged (json_bytes, seq, updated_at)."""
+        with self._lock:
+            return self.merged_json_bytes, self.merged_json_seq, self.merged_json_updated_at
 
 
 INDEX_HTML = """<!doctype html>
@@ -151,30 +222,67 @@ INDEX_HTML = """<!doctype html>
 <style>
 body { font-family: system-ui, sans-serif; margin: 1.5rem; background: #111; color: #eee; }
 .wrap { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: flex-start; }
+.col { display: flex; flex-direction: column; gap: 1rem; max-width: 520px; width: 100%; }
 img { max-width: 720px; width: 100%; border: 1px solid #333; background: #000; }
-pre { background: #1c1c1c; padding: 1rem; border-radius: 6px; max-width: 520px; overflow: auto; font-size: 13px; }
+h3 { margin: 0 0 0.4rem 0; font-size: 1rem; color: #9cf; }
+pre { background: #1c1c1c; padding: 1rem; border-radius: 6px; margin: 0; overflow: auto; font-size: 13px; }
 a { color: #6cf; }
 </style>
 </head>
 <body>
 <h2>ESP32-S3 SXGA + Sensor Feed</h2>
-<p>Public endpoints: <a href="/Image">/Image</a> (JPEG with boxes) | <a href="/Image/raw">/Image/raw</a> (raw JPEG) | <a href="/JSON">/JSON</a> (JSON) | <a href="/health">/health</a></p>
+<p>Public endpoints:
+  <a href="/Image">/Image</a> (JPEG with boxes) |
+  <a href="/Image/raw">/Image/raw</a> (raw JPEG) |
+  <a href="/Camera">/Camera</a> (camera JSON) |
+  <a href="/Sensor">/Sensor</a> (sensor JSON) |
+  <a href="/JSON">/JSON</a> (merged JSON) |
+  <a href="/health">/health</a>
+</p>
 <div class="wrap">
   <img id="cam" src="/Image" alt="Waiting for first frame...">
-  <pre id="meta">Waiting for first JSON...</pre>
+  <div class="col">
+    <div>
+      <h3>Sensor JSON (/Sensor)</h3>
+      <pre id="sensor">Waiting for first sensor reading...</pre>
+    </div>
+    <div>
+      <h3>Camera JSON (/Camera)</h3>
+      <pre id="camera">Waiting for first camera frame...</pre>
+    </div>
+  </div>
 </div>
 <script>
-async function refresh() {
-  document.getElementById('cam').src = '/Image?t=' + Date.now();
+let lastCamSeq = null;
+async function refreshSensor() {
   try {
-    const r = await fetch('/JSON?t=' + Date.now());
-    document.getElementById('meta').textContent = r.ok ? JSON.stringify(await r.json(), null, 2) : ('HTTP ' + r.status);
+    const r = await fetch('/Sensor?t=' + Date.now());
+    document.getElementById('sensor').textContent = r.ok ? JSON.stringify(await r.json(), null, 2) : ('HTTP ' + r.status);
   } catch (e) {
-    document.getElementById('meta').textContent = String(e);
+    document.getElementById('sensor').textContent = String(e);
   }
 }
-refresh();
-setInterval(refresh, 5000);
+async function refreshCamera() {
+  try {
+    const r = await fetch('/Camera?t=' + Date.now());
+    if (r.ok) {
+      const seq = r.headers.get('X-Frame-Seq');
+      document.getElementById('camera').textContent = JSON.stringify(await r.json(), null, 2);
+      if (seq !== lastCamSeq) {
+        lastCamSeq = seq;
+        document.getElementById('cam').src = '/Image?t=' + Date.now();
+      }
+    } else {
+      document.getElementById('camera').textContent = 'HTTP ' + r.status;
+    }
+  } catch (e) {
+    document.getElementById('camera').textContent = String(e);
+  }
+}
+refreshSensor();
+refreshCamera();
+setInterval(refreshSensor, 5000);
+setInterval(refreshCamera, 5000);
 </script>
 </body>
 </html>
@@ -263,6 +371,28 @@ def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
                 self._send_bytes(HTTPStatus.OK, "image/jpeg", img, headers)
                 return
 
+            if path in ("/Sensor", "/sensor"):
+                raw, seq, updated = state.get_sensor()
+                if raw is None:
+                    self._send_json_obj(HTTPStatus.NOT_FOUND, {"ok": False, "error": "no_sensor_yet"})
+                    return
+                headers = {"X-Sensor-Seq": str(seq)}
+                if updated is not None:
+                    headers["X-Updated-At"] = datetime.fromtimestamp(updated, tz=timezone.utc).isoformat()
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", raw, headers)
+                return
+
+            if path in ("/Camera", "/camera"):
+                raw, seq, updated = state.get_camera()
+                if raw is None:
+                    self._send_json_obj(HTTPStatus.NOT_FOUND, {"ok": False, "error": "no_camera_yet"})
+                    return
+                headers = {"X-Frame-Seq": str(seq)}
+                if updated is not None:
+                    headers["X-Updated-At"] = datetime.fromtimestamp(updated, tz=timezone.utc).isoformat()
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", raw, headers)
+                return
+
             if path in ("/JSON", "/json"):
                 raw, seq, updated = state.get_json()
                 if raw is None:
@@ -276,7 +406,8 @@ def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/health":
                 img, img_seq, img_ts = state.get_image()
-                raw, json_seq, json_ts = state.get_json()
+                cam_raw, cam_seq, cam_ts = state.get_camera()
+                sen_raw, sen_seq, sen_ts = state.get_sensor()
                 now = time.time()
                 self._send_json_obj(
                     HTTPStatus.OK,
@@ -286,9 +417,12 @@ def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
                         "image_bytes": len(img) if img else 0,
                         "image_seq": img_seq,
                         "image_age_s": round(now - img_ts, 2) if img_ts else None,
-                        "has_json": raw is not None,
-                        "json_seq": json_seq,
-                        "json_age_s": round(now - json_ts, 2) if json_ts else None,
+                        "has_camera": cam_raw is not None,
+                        "camera_seq": cam_seq,
+                        "camera_age_s": round(now - cam_ts, 2) if cam_ts else None,
+                        "has_sensor": sen_raw is not None,
+                        "sensor_seq": sen_seq,
+                        "sensor_age_s": round(now - sen_ts, 2) if sen_ts else None,
                     },
                 )
                 return
@@ -320,7 +454,7 @@ def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
                 self._send_json_obj(HTTPStatus.OK, {"ok": True, "seq": seq, "bytes": len(body)})
                 return
 
-            if path in ("/JSON", "/json"):
+            if path in ("/Sensor", "/sensor", "/Camera", "/camera", "/JSON", "/json"):
                 body = self._read_body(MAX_JSON_BYTES)
                 if body is None:
                     return
@@ -336,16 +470,34 @@ def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
                 if not state.verify_publisher(pub_id, pub_key):
                     self._send_json_obj(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
                     return
-                payload.pop("publisher_key", None)  # Never expose the publish secret via GET /JSON.
+                payload.pop("publisher_key", None)  # Never expose the publish secret via GET endpoints.
                 payload["publisher_id"] = pub_id
-                seq = state.set_json(payload)
-                heads = payload.get("head_count", len(payload.get("boxes", [])))
-                sensor = payload.get("sensor", {})
-                temp = sensor.get("temperature_c")
-                print(
-                    f"[PUBLISH /JSON]  seq={seq} bytes={len(body)} heads={heads} temp_c={temp} publisher={pub_id}",
-                    flush=True,
-                )
+                low = path.lower()
+                if low == "/sensor":
+                    seq = state.set_sensor(payload)
+                    sensor = payload.get("sensor", payload)
+                    temp = sensor.get("temperature_c") if isinstance(sensor, dict) else None
+                    hum = sensor.get("humidity_pct") if isinstance(sensor, dict) else None
+                    print(
+                        f"[PUBLISH /Sensor] seq={seq} bytes={len(body)} temp_c={temp} hum={hum} publisher={pub_id}",
+                        flush=True,
+                    )
+                elif low == "/camera":
+                    seq = state.set_camera(payload)
+                    heads = payload.get("head_count", len(payload.get("boxes", [])))
+                    print(
+                        f"[PUBLISH /Camera] seq={seq} bytes={len(body)} heads={heads} publisher={pub_id}",
+                        flush=True,
+                    )
+                else:
+                    seq = state.set_legacy_json(payload)
+                    heads = payload.get("head_count", len(payload.get("boxes", [])))
+                    sensor = payload.get("sensor", {})
+                    temp = sensor.get("temperature_c") if isinstance(sensor, dict) else None
+                    print(
+                        f"[PUBLISH /JSON]   seq={seq} bytes={len(body)} heads={heads} temp_c={temp} publisher={pub_id}",
+                        flush=True,
+                    )
                 self._send_json_obj(HTTPStatus.OK, {"ok": True, "seq": seq})
                 return
 
@@ -410,8 +562,8 @@ def main() -> None:
         ngrok_proc = subprocess.Popen(cmd)
 
     print(f"API server listening on http://{args.host}:{args.port}", flush=True)
-    print(f"  Public GET:     /Image (with boxes), /Image/raw, /JSON, /, /health", flush=True)
-    print(f"  Protected POST: /Image, /JSON (X-Publisher-Id: {args.publisher_id})", flush=True)
+    print(f"  Public GET:     /Image (with boxes), /Image/raw, /Camera, /Sensor, /JSON (merged), /, /health", flush=True)
+    print(f"  Protected POST: /Image, /Camera, /Sensor, /JSON (X-Publisher-Id: {args.publisher_id})", flush=True)
     if not args.ngrok:
         print(f"  Expose with:    ngrok http {args.port}", flush=True)
         print(f"  Static domain:  ngrok http --domain=<your-domain>.ngrok-free.app {args.port}", flush=True)

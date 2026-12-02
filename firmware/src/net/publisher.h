@@ -36,11 +36,21 @@ namespace headcount {
 #ifndef PUBLISHER_KEY
 #define PUBLISHER_KEY ""
 #endif
-#ifndef PUBLISH_INTERVAL_MS
-#define PUBLISH_INTERVAL_MS 5000
+#ifndef SENSOR_INTERVAL_MS
+#define SENSOR_INTERVAL_MS 5000
+#endif
+#ifndef CAMERA_INTERVAL_MS
+#define CAMERA_INTERVAL_MS 30000
 #endif
 
-struct PublishResult {
+struct SensorPublishResult {
+    bool attempted = false;
+    bool ok = false;
+    int http_code = 0;
+    float upload_ms = 0.0f;
+};
+
+struct CameraPublishResult {
     bool attempted = false;
     bool image_ok = false;
     bool json_ok = false;
@@ -60,7 +70,8 @@ Preferences g_prefs;
 std::string g_base_url;
 std::string g_pub_id;
 std::string g_pub_key;
-uint32_t g_interval_ms = PUBLISH_INTERVAL_MS;
+uint32_t g_sensor_interval_ms = SENSOR_INTERVAL_MS;
+uint32_t g_camera_interval_ms = CAMERA_INTERVAL_MS;
 std::string g_serial_line;
 
 std::string trim_trailing_slash(std::string url) {
@@ -93,14 +104,46 @@ int post_with_client(HTTPClient &http, WiFiClient &client, const std::string &ur
     return code;
 }
 
-std::string build_publish_json(const FrameResult &res, const Bme280Reading &sensor, uint32_t frame_seq,
-                               size_t jpeg_len, float bme_ms, float image_upload_ms) {
+std::string build_sensor_json(const Bme280Reading &sensor, uint32_t sensor_seq, float bme_ms) {
+    std::string out;
+    out.reserve(512);
+
+    const std::string ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "";
+    appendf(out,
+            "{\"ok\":true,\"type\":\"sensor\",\"publisher_id\":\"%s\",\"sensor_seq\":%lu,\"uptime_ms\":%lu,"
+            "\"wifi_rssi_dbm\":%d,\"ip\":\"%s\",",
+            g_pub_id.c_str(), static_cast<unsigned long>(sensor_seq), static_cast<unsigned long>(millis()),
+            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0, ip.c_str());
+
+    if (sensor.ok) {
+        appendf(out,
+                "\"sensor\":{\"type\":\"BME280\",\"ok\":true,\"temperature_c\":%.2f,\"humidity_pct\":%.2f,"
+                "\"pressure_hpa\":%.2f,\"altitude_m\":%.2f,\"i2c_addr\":\"0x%02X\",\"reads\":%lu,\"chip_resets\":%lu},",
+                sensor.temperature_c, sensor.humidity_pct, sensor.pressure_hpa, sensor.altitude_m,
+                static_cast<unsigned>(sensor.i2c_addr), static_cast<unsigned long>(sensor.reads),
+                static_cast<unsigned long>(sensor.chip_resets));
+    } else {
+        appendf(out,
+                "\"sensor\":{\"type\":\"BME280\",\"ok\":false,\"temperature_c\":null,\"humidity_pct\":null,"
+                "\"pressure_hpa\":null,\"altitude_m\":null,\"reads\":%lu,\"chip_resets\":%lu},",
+                static_cast<unsigned long>(sensor.reads), static_cast<unsigned long>(sensor.chip_resets));
+    }
+
+    appendf(out,
+            "\"timing_ms\":{\"sensor_read\":%.2f},"
+            "\"memory\":{\"free_sram\":%u,\"free_psram\":%u}}",
+            bme_ms, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    return out;
+}
+
+std::string build_camera_json(const FrameResult &res, uint32_t frame_seq, size_t jpeg_len, float image_upload_ms) {
     std::string out;
     out.reserve(2048 + res.boxes.size() * 48 + res.tiles.size() * 32);
 
     const std::string ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "";
     appendf(out,
-            "{\"ok\":true,\"publisher_id\":\"%s\",\"frame_seq\":%lu,\"uptime_ms\":%lu,"
+            "{\"ok\":true,\"type\":\"camera\",\"publisher_id\":\"%s\",\"frame_seq\":%lu,\"uptime_ms\":%lu,"
             "\"wifi_rssi_dbm\":%d,\"ip\":\"%s\","
             "\"image\":{\"width\":%d,\"height\":%d,\"format\":\"JPEG\",\"bytes\":%u,\"quality\":%d},"
             "\"head_count\":%u,",
@@ -119,26 +162,12 @@ std::string build_publish_json(const FrameResult &res, const Bme280Reading &sens
         appendf(out, "%s[%d,%d,%d,%d,%d]", i ? "," : "", t.x1, t.y1, t.x2, t.y2, t.is_overview ? 1 : 0);
     }
 
-    if (sensor.ok) {
-        appendf(out,
-                "],\"sensor\":{\"type\":\"BME280\",\"ok\":true,\"temperature_c\":%.2f,\"humidity_pct\":%.2f,"
-                "\"pressure_hpa\":%.2f,\"altitude_m\":%.2f,\"i2c_addr\":\"0x%02X\",\"reads\":%lu,\"chip_resets\":%lu},",
-                sensor.temperature_c, sensor.humidity_pct, sensor.pressure_hpa, sensor.altitude_m,
-                static_cast<unsigned>(sensor.i2c_addr), static_cast<unsigned long>(sensor.reads),
-                static_cast<unsigned long>(sensor.chip_resets));
-    } else {
-        appendf(out,
-                "],\"sensor\":{\"type\":\"BME280\",\"ok\":false,\"temperature_c\":null,\"humidity_pct\":null,"
-                "\"pressure_hpa\":null,\"altitude_m\":null,\"reads\":%lu,\"chip_resets\":%lu},",
-                static_cast<unsigned long>(sensor.reads), static_cast<unsigned long>(sensor.chip_resets));
-    }
-
     appendf(out,
-            "\"timing_ms\":{\"capture_wait\":%.2f,\"jpeg_decode\":%.2f,\"preprocess\":%.2f,"
-            "\"inference\":%.2f,\"postprocess\":%.2f,\"pipeline_total\":%.2f,\"sensor_read\":%.2f,\"image_upload\":%.2f},"
+            "],\"timing_ms\":{\"capture_wait\":%.2f,\"jpeg_decode\":%.2f,\"preprocess\":%.2f,"
+            "\"inference\":%.2f,\"postprocess\":%.2f,\"pipeline_total\":%.2f,\"image_upload\":%.2f},"
             "\"memory\":{\"free_sram\":%u,\"free_psram\":%u}}",
-            res.capture.wait_ms, res.jpeg_dec_ms, res.pre_ms, res.inf_ms, res.dec_ms, res.total_ms, bme_ms,
-            image_upload_ms, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            res.capture.wait_ms, res.jpeg_dec_ms, res.pre_ms, res.inf_ms, res.dec_ms, res.total_ms, image_upload_ms,
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     return out;
 }
@@ -148,13 +177,15 @@ void save_publisher_prefs() {
     g_prefs.putString("url", g_base_url.c_str());
     g_prefs.putString("id", g_pub_id.c_str());
     g_prefs.putString("key", g_pub_key.c_str());
-    g_prefs.putUInt("interval", g_interval_ms);
+    g_prefs.putUInt("sensor_int", g_sensor_interval_ms);
+    g_prefs.putUInt("camera_int", g_camera_interval_ms);
     g_prefs.end();
 }
 
 void print_publisher_config() {
-    Serial.printf("[CFG] URL='%s' ID='%s' INTERVAL=%lu ms WiFi=%s (%s, RSSI=%d dBm)\n", g_base_url.c_str(),
-                  g_pub_id.c_str(), static_cast<unsigned long>(g_interval_ms),
+    Serial.printf("[CFG] URL='%s' ID='%s' SENSOR_INTERVAL=%lu ms CAMERA_INTERVAL=%lu ms WiFi=%s (%s, RSSI=%d dBm)\n",
+                  g_base_url.c_str(), g_pub_id.c_str(), static_cast<unsigned long>(g_sensor_interval_ms),
+                  static_cast<unsigned long>(g_camera_interval_ms),
                   WiFi.status() == WL_CONNECTED ? "OK" : "DISCONNECTED", WiFi.localIP().toString().c_str(),
                   WiFi.RSSI());
 }
@@ -179,17 +210,25 @@ void handle_serial_line(const std::string &raw) {
         g_pub_id = line.substr(3);
         save_publisher_prefs();
         Serial.printf("[CFG] Saved ID='%s'\n", g_pub_id.c_str());
-    } else if (line.rfind("INTERVAL ", 0) == 0) {
-        const long ms = strtol(line.substr(9).c_str(), nullptr, 10);
+    } else if (line.rfind("SENSOR_INTERVAL ", 0) == 0) {
+        const long ms = strtol(line.substr(16).c_str(), nullptr, 10);
         if (ms >= static_cast<long>(MIN_PUBLISH_INTERVAL_MS)) {
-            g_interval_ms = static_cast<uint32_t>(ms);
+            g_sensor_interval_ms = static_cast<uint32_t>(ms);
             save_publisher_prefs();
-            Serial.printf("[CFG] Saved INTERVAL=%lu ms\n", static_cast<unsigned long>(g_interval_ms));
+            Serial.printf("[CFG] Saved SENSOR_INTERVAL=%lu ms\n", static_cast<unsigned long>(g_sensor_interval_ms));
+        }
+    } else if (line.rfind("CAMERA_INTERVAL ", 0) == 0) {
+        const long ms = strtol(line.substr(16).c_str(), nullptr, 10);
+        if (ms >= static_cast<long>(MIN_PUBLISH_INTERVAL_MS)) {
+            g_camera_interval_ms = static_cast<uint32_t>(ms);
+            save_publisher_prefs();
+            Serial.printf("[CFG] Saved CAMERA_INTERVAL=%lu ms\n", static_cast<unsigned long>(g_camera_interval_ms));
         }
     } else if (line == "STATUS") {
         print_publisher_config();
     } else {
-        Serial.println("[CFG] Commands: URL <https://...>, KEY <secret>, ID <name>, INTERVAL <ms>, STATUS");
+        Serial.println(
+            "[CFG] Commands: URL <https://...>, KEY <secret>, ID <name>, SENSOR_INTERVAL <ms>, CAMERA_INTERVAL <ms>, STATUS");
     }
 }
 
@@ -226,7 +265,8 @@ bool init_publisher() {
     g_base_url = trim_trailing_slash(PUBLISH_BASE_URL);
     g_pub_id = PUBLISHER_ID;
     g_pub_key = PUBLISHER_KEY;
-    g_interval_ms = PUBLISH_INTERVAL_MS;
+    g_sensor_interval_ms = SENSOR_INTERVAL_MS;
+    g_camera_interval_ms = CAMERA_INTERVAL_MS;
 
     if (g_prefs.begin("publisher", true)) {
         if (g_base_url.empty()) {
@@ -237,8 +277,10 @@ bool init_publisher() {
         if (saved_id.length() > 0) g_pub_id = saved_id.c_str();
         const String saved_key = g_prefs.getString("key", "");
         if (saved_key.length() > 0) g_pub_key = saved_key.c_str();
-        const uint32_t saved_interval = g_prefs.getUInt("interval", 0);
-        if (saved_interval >= MIN_PUBLISH_INTERVAL_MS) g_interval_ms = saved_interval;
+        const uint32_t saved_sensor_int = g_prefs.getUInt("sensor_int", 0);
+        if (saved_sensor_int >= MIN_PUBLISH_INTERVAL_MS) g_sensor_interval_ms = saved_sensor_int;
+        const uint32_t saved_camera_int = g_prefs.getUInt("camera_int", 0);
+        if (saved_camera_int >= MIN_PUBLISH_INTERVAL_MS) g_camera_interval_ms = saved_camera_int;
         g_prefs.end();
     }
 
@@ -266,13 +308,37 @@ void poll_serial_config() {
     }
 }
 
-uint32_t publish_interval_ms() { return g_interval_ms; }
+uint32_t sensor_interval_ms() { return g_sensor_interval_ms; }
+uint32_t camera_interval_ms() { return g_camera_interval_ms; }
 bool has_publish_url() { return !g_base_url.empty(); }
 
-// Publishes the latest SXGA JPEG to <base>/Image and detection+sensor JSON to <base>/JSON.
-PublishResult publish_frame_and_json(const FrameResult &res, const Bme280Reading &sensor, uint32_t frame_seq,
-                                     const uint8_t *jpg, size_t jpg_len, float bme_ms) {
-    PublishResult out;
+// Publishes the latest BME280 sensor JSON to <base>/Sensor.
+SensorPublishResult publish_sensor_json(const Bme280Reading &sensor, uint32_t sensor_seq, float bme_ms) {
+    SensorPublishResult out;
+    if (g_base_url.empty() || !ensure_wifi_connected()) return out;
+    out.attempted = true;
+
+    const bool is_https = g_base_url.rfind("https://", 0) == 0;
+    HTTPClient http;
+    WiFiClient plain_client;
+    WiFiClientSecure tls_client;
+    if (is_https) tls_client.setInsecure();
+    WiFiClient &client = is_https ? static_cast<WiFiClient &>(tls_client) : plain_client;
+
+    const std::string json = build_sensor_json(sensor, sensor_seq, bme_ms);
+    int64_t t = esp_timer_get_time();
+    out.http_code = post_with_client(http, client, g_base_url + "/Sensor", "application/json",
+                                     reinterpret_cast<const uint8_t *>(json.data()), json.size(), false);
+    out.upload_ms = lap_ms(t);
+    out.ok = out.http_code >= 200 && out.http_code < 300;
+    client.stop();
+    return out;
+}
+
+// Publishes the latest SXGA JPEG to <base>/Image and camera/detection JSON to <base>/Camera.
+CameraPublishResult publish_camera_and_json(const FrameResult &res, uint32_t frame_seq, const uint8_t *jpg,
+                                            size_t jpg_len) {
+    CameraPublishResult out;
     if (g_base_url.empty() || !ensure_wifi_connected()) return out;
     out.attempted = true;
 
@@ -288,9 +354,9 @@ PublishResult publish_frame_and_json(const FrameResult &res, const Bme280Reading
     out.image_ms = lap_ms(t);
     out.image_ok = out.image_http >= 200 && out.image_http < 300;
 
-    const std::string json = build_publish_json(res, sensor, frame_seq, jpg_len, bme_ms, out.image_ms);
+    const std::string json = build_camera_json(res, frame_seq, jpg_len, out.image_ms);
     t = esp_timer_get_time();
-    out.json_http = post_with_client(http, client, g_base_url + "/JSON", "application/json",
+    out.json_http = post_with_client(http, client, g_base_url + "/Camera", "application/json",
                                      reinterpret_cast<const uint8_t *>(json.data()), json.size(), false);
     out.json_ms = lap_ms(t);
     out.json_ok = out.json_http >= 200 && out.json_http < 300;

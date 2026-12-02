@@ -15,7 +15,7 @@ STRING_KEYS = (
     "PUBLISHER_KEY",
     "WIFI_TEST_URL",
 )
-INT_KEYS = ("PUBLISH_INTERVAL_MS",)
+INT_KEYS = ("SENSOR_INTERVAL_MS", "CAMERA_INTERVAL_MS", "PUBLISH_INTERVAL_MS")
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
