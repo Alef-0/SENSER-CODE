@@ -38,9 +38,10 @@ constexpr uint32_t CAPTURE_TIMEOUT_MS = 5000;
 bool g_cam_ok = false;
 int g_cam_jpeg_q = CAM_DEFAULT_JPEG_Q;
 std::string g_cam_err;
-uint8_t *g_jpeg_copy = nullptr;
+uint8_t *g_jpeg_copy = nullptr;  // Continuous mode only: the driver reuses its buffers, so frames are copied.
 size_t g_jpeg_copy_cap = 262144;
-size_t g_jpeg_copy_len = 0;
+const uint8_t *g_jpeg = nullptr;  // The last frame: g_jpeg_copy, or on demand the driver's held buffer.
+size_t g_jpeg_len = 0;
 
 SemaphoreHandle_t g_cap_start_sem = nullptr;
 SemaphoreHandle_t g_cap_done_sem = nullptr;
@@ -88,18 +89,31 @@ bool wait_inflight_capture(float &wait_ms) {
     return done;
 }
 
-// Copies the frame into g_jpeg_copy, growing it if needed.
-bool copy_jpeg(const camera_fb_t &fb) {
-    if (!fb.buf || fb.len == 0) return false;
-    if (fb.len > g_jpeg_copy_cap) {
-        void *grown = heap_caps_realloc(g_jpeg_copy, fb.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!grown) return false;
-        g_jpeg_copy = static_cast<uint8_t *>(grown);
-        g_jpeg_copy_cap = fb.len;
+// Makes the frame available through jpeg_data(), then releases it. On demand, release_frame() holds the buffer
+// until the next grab_frame(), so it is used without a copy. In continuous mode it is copied into g_jpeg_copy,
+// which grows if needed.
+bool keep_jpeg(camera_fb_t *fb) {
+    bool ok = fb->buf && fb->len > 0;
+    if (ok && !CONTINUOUS_CAPTURE) {
+        g_jpeg = fb->buf;
+        g_jpeg_len = fb->len;
+    } else if (ok) {
+        if (fb->len > g_jpeg_copy_cap) {
+            void *grown = heap_caps_realloc(g_jpeg_copy, fb->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (grown) {
+                g_jpeg_copy = static_cast<uint8_t *>(grown);
+                g_jpeg_copy_cap = fb->len;
+            }
+            ok = grown != nullptr;
+        }
+        if (ok) {
+            memcpy(g_jpeg_copy, fb->buf, fb->len);
+            g_jpeg = g_jpeg_copy;
+            g_jpeg_len = fb->len;
+        }
     }
-    memcpy(g_jpeg_copy, fb.buf, fb.len);
-    g_jpeg_copy_len = fb.len;
-    return true;
+    release_frame(fb);
+    return ok;
 }
 
 // Frees everything init_camera() set up, stores the error and returns false.
@@ -154,8 +168,12 @@ bool init_camera() {
     }
 
     const bool decoder_ok = init_jpeg_decoder(CAM_SXGA_W, CAM_SXGA_H);
-    g_jpeg_copy = static_cast<uint8_t *>(heap_caps_malloc(g_jpeg_copy_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!decoder_ok || !g_jpeg_copy) return abort_camera_init("Failed to allocate PSRAM SXGA RGB565/JPEG buffers");
+    if (CONTINUOUS_CAPTURE) {
+        g_jpeg_copy = static_cast<uint8_t *>(heap_caps_malloc(g_jpeg_copy_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (!decoder_ok || (CONTINUOUS_CAPTURE && !g_jpeg_copy)) {
+        return abort_camera_init("Failed to allocate PSRAM SXGA RGB565/JPEG buffers");
+    }
 
     // Drop initial frames so OV2640 auto-exposure/AWB settle.
     for (int i = 0; i < 2; ++i) {
@@ -181,9 +199,11 @@ void trigger_async_capture() {
     xSemaphoreGive(g_cap_start_sem);
 }
 
-// Copies one JPEG frame into the buffer returned by jpeg_data(), using the background frame if allowed.
+// Takes one JPEG frame, available through jpeg_data() until the next call. Uses the background frame if allowed.
 bool acquire_jpeg_frame(bool use_overlap, uint8_t quality, CaptureTiming &timing) {
     timing = {};
+    g_jpeg = nullptr;  // On demand, the held buffer goes back to the driver below.
+    g_jpeg_len = 0;
     if (!g_cam_ok || !wait_inflight_capture(timing.wait_ms)) return false;
 
     const bool change_quality = quality >= 4 && quality <= 63 && quality != g_cam_jpeg_q;
@@ -206,16 +226,13 @@ bool acquire_jpeg_frame(bool use_overlap, uint8_t quality, CaptureTiming &timing
         timing.wait_ms += lap_ms(t);
         timing.background_ms = timing.wait_ms;
     }
-    if (!fb) return false;
-    const bool copied = copy_jpeg(*fb);
-    release_frame(fb);
-    return copied;
+    return fb && keep_jpeg(fb);
 }
 
 bool camera_ok() { return g_cam_ok; }
 const char *camera_error() { return g_cam_err.c_str(); }
 int camera_jpeg_quality() { return g_cam_jpeg_q; }
-const uint8_t *jpeg_data() { return g_jpeg_copy; }
-size_t jpeg_size() { return g_jpeg_copy_len; }
+const uint8_t *jpeg_data() { return g_jpeg; }
+size_t jpeg_size() { return g_jpeg_len; }
 
 }  // namespace headcount

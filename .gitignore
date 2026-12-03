@@ -19,14 +19,24 @@ __pycache__/
 
 # Base model weights
 /weights/
+# Candidate face-point model weights (its README.md is kept)
+/new_model/weights/
+# Images anywhere under new_model (case-insensitive: .png, .PNG, .Jpg, ...)
+/new_model/**/*.[pP][nN][gG]
+/new_model/**/*.[jJ][pP][gG]
+/new_model/**/*.[jJ][pP][eE][gG]
+/new_model/**/*.[gG][iI][fF]
+/new_model/**/*.[bB][mM][pP]
+/new_model/**/*.[wW][eE][bB][pP]
+/new_model/**/*.[tT][iI][fF]
+/new_model/**/*.[tT][iI][fF][fF]
 
-# Outputs: captures (can include photos of people), stress-test logs and training runs.
+# Outputs: captures can include photos of people), stress-test logs and training runs.
 # Only the deployed model and the benchmark summary are kept. To keep another run, add a line like the last one.
-/runs/*
-!/runs/detect/
+/runs/detect/
 /runs/detect/*
-!/runs/detect/benchmark_summary.*
-!/runs/detect/yolo11n_p3p4_head_320_rebal_e80/
+/runs/detect/benchmark_summary.*
+/runs/detect/yolo11n_p3p4_head_320_rebal_e80/
 
 # Project archive
 /FinalFiles.zip

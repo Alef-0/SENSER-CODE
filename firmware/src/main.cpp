@@ -45,13 +45,16 @@ void run_sensor_cycle() {
 
     if (sensor.ok) {
         Serial.printf(
-            "[SENSOR #%lu] T=%.2fC H=%.1f%% P=%.1fhPa (rst=%lu) | bme=%.0f up=%.0f(%d) total=%.0fms | SRAM=%u\n",
+            "[SENSOR #%lu] T=%.2fC H=%.1f%% P=%.1fhPa (rst=%lu) | bme=%.0f up=%.0f(%d) total=%.0fms | conn=%lu "
+            "SRAM=%u\n",
             static_cast<unsigned long>(g_sensor_seq), sensor.temperature_c, sensor.humidity_pct, sensor.pressure_hpa,
             static_cast<unsigned long>(sensor.chip_resets), bme_ms, pub.upload_ms, pub.http_code, total_ms,
+            static_cast<unsigned long>(headcount::publish_connections()),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     } else {
-        Serial.printf("[SENSOR #%lu] BME280=FAIL | bme=%.0f up=%.0f(%d) total=%.0fms | SRAM=%u\n",
+        Serial.printf("[SENSOR #%lu] BME280=FAIL | bme=%.0f up=%.0f(%d) total=%.0fms | conn=%lu SRAM=%u\n",
                       static_cast<unsigned long>(g_sensor_seq), bme_ms, pub.upload_ms, pub.http_code, total_ms,
+                      static_cast<unsigned long>(headcount::publish_connections()),
                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     }
 }
@@ -70,7 +73,9 @@ void run_camera_cycle() {
         .trigger_conf = DEFAULT_TRIGGER_CONF,
         .max_tiles = headcount::MAX_ZOOM_TILES,
         .mode = dl::RUNTIME_MODE_MULTI_CORE,
-        .use_overlap = headcount::CONTINUOUS_CAPTURE,
+        // Always a new picture, taken at the start of this cycle. Overlap would take it during the last
+        // inference and keep it until the next cycle, so the image sent would be CAMERA_INTERVAL_MS old.
+        .use_overlap = false,
         .jpeg_quality = 0,
         .proportional_zoom = false,
     };
@@ -89,14 +94,22 @@ void run_camera_cycle() {
     const float cycle_ms = headcount::lap_ms(cycle_t);
     headcount::end_request();
 
+    size_t face_count = 0;
+    if (headcount::model_has_keypoints()) {
+        for (const auto &b : res.boxes) {
+            if (b.has_face) ++face_count;
+        }
+    }
     Serial.printf(
-        "[CAMERA #%lu] %dx%d %uB | heads=%u passes=%u | cap=%.0f dec=%.0f inf=%.0f upImg=%.0f(%d) upCam=%.0f(%d) "
-        "total=%.0fms | SRAM=%u\n",
+        "[CAMERA #%lu] %dx%d %uB | heads=%u faces=%u passes=%u | cap=%.0f dec=%.0f pre=%.0f inf=%.0f post=%.0f "
+        "upImg=%.0f(%d) upCam=%.0f(%d) total=%.0fms | conn=%lu SRAM=%u PSRAM=%u\n",
         static_cast<unsigned long>(g_camera_seq), res.width, res.height,
         static_cast<unsigned>(headcount::jpeg_size()), static_cast<unsigned>(res.boxes.size()),
-        static_cast<unsigned>(res.tiles.size()), res.capture.wait_ms, res.jpeg_dec_ms, res.inf_ms, pub.image_ms,
-        pub.image_http, pub.json_ms, pub.json_http, cycle_ms,
-        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        static_cast<unsigned>(face_count), static_cast<unsigned>(res.tiles.size()), res.capture.wait_ms,
+        res.jpeg_dec_ms, res.pre_ms, res.inf_ms, res.dec_ms, pub.image_ms, pub.image_http, pub.json_ms,
+        pub.json_http, cycle_ms, static_cast<unsigned long>(headcount::publish_connections()),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
 }
 
 }  // namespace
@@ -117,8 +130,13 @@ void setup() {
     Serial.printf("[INIT] Camera SXGA: %s (%s)\n", cam_ok ? "OK" : "FAILED", headcount::camera_error());
 
     const bool model_ok = headcount::load_partition_model();
-    Serial.printf("[INIT] Model ESP-DL: %s (%s)\n", model_ok ? "OK" : "FAILED",
-                  headcount::model_error() ? headcount::model_error() : "ready");
+    const auto &minfo = headcount::model_info();
+    Serial.printf("[INIT] Model ESP-DL: %s (%s | kpts=%s param_copy=%s model_psram=%u model_sram=%u free_psram=%u free_sram=%u)\n",
+                  model_ok ? "OK" : "FAILED", headcount::model_error() ? headcount::model_error() : "ready",
+                  headcount::model_has_keypoints() ? "yes" : "no", minfo.param_copy ? "yes" : "no",
+                  static_cast<unsigned>(minfo.psram), static_cast<unsigned>(minfo.sram),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
 
     const bool bme_ok = headcount::init_bme280();
     Serial.printf("[INIT] BME280: %s (addr=0x%02X)\n", bme_ok ? "OK" : "NOT FOUND",

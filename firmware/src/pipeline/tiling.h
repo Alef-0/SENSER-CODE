@@ -232,7 +232,18 @@ void unletterbox_boxes(std::vector<BoxDet> &boxes, const LetterboxMeta &m, const
     const auto map_y = [&](float y) {
         return std::clamp((y - m.pad_y) * inv_scale, 0.0f, static_cast<float>(win.height())) + win.y1;
     };
-    for (auto &b : boxes) b = {map_x(b.x1), map_y(b.y1), map_x(b.x2), map_y(b.y2), b.score};
+    for (auto &b : boxes) {
+        b.x1 = map_x(b.x1);
+        b.y1 = map_y(b.y1);
+        b.x2 = map_x(b.x2);
+        b.y2 = map_y(b.y2);
+        if (b.has_face) {
+            for (auto &kp : b.kpts) {
+                kp.x = map_x(kp.x);
+                kp.y = map_y(kp.y);
+            }
+        }
+    }
 }
 
 // Removes large boxes cut off by an inner tile edge; the overview or a neighboring tile sees the whole head.

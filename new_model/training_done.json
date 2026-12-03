@@ -1,0 +1,24 @@
+{
+  "model": "yolo11n_p3p4_pose",
+  "imgsz": 320,
+  "hyp": {
+    "epochs": 40,
+    "batch": 16,
+    "patience": 0,
+    "cos_lr": true,
+    "mosaic": 0.75,
+    "close_mosaic": 10,
+    "scale": 0.45,
+    "degrees": 5.0,
+    "cls": 0.5,
+    "workers": 4,
+    "seed": 42,
+    "amp": true,
+    "cache": false
+  },
+  "sensor_aug": true,
+  "distill_teacher": "",
+  "init_weights": "runs/detect/yolo11n_p3p4_head_320_rebal_e80/weights/best.pt",
+  "yolo_root": "data/yolo_320_kps",
+  "completed_at_utc": "2026-12-03T07:02:10.099319+00:00"
+}

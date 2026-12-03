@@ -116,14 +116,15 @@ void send_info() {
                   "\"free_psram\":%u,\"free_sram\":%u,\"cam_ok\":%s,\"cam_res\":\"%dx%d\","
                   "\"cam_continuous\":%s,\"cam_fmt\":\"JPEG\",\"cam_xclk_mhz\":%d,\"cam_jpeg_q\":%d,\"cam_err\":\"%s\","
                   "\"crashes\":%u,\"crash_stage\":\"%s\",\"crash_reason\":%u,"
-                  "\"default_conf\":%.4f,\"default_trigger_conf\":%.4f,\"default_iou\":%.4f,\"heads\":[",
+                  "\"default_conf\":%.4f,\"default_trigger_conf\":%.4f,\"default_iou\":%.4f,\"has_keypoints\":%s,\"heads\":[",
                   static_cast<unsigned>(MAX_UPLOAD_JPEG), CAM_SXGA_W * CAM_SXGA_H, model_imgsz(),
                   dl::dtype_to_string(model_input()->dtype), model_input()->exponent.get(),
                   json_bool(info.param_copy), static_cast<unsigned>(info.psram), static_cast<unsigned>(info.sram),
                   free_memory(MALLOC_CAP_SPIRAM), free_memory(MALLOC_CAP_INTERNAL), json_bool(camera_ok()),
                   CAM_SXGA_W, CAM_SXGA_H, json_bool(CONTINUOUS_CAPTURE), CAM_XCLK_HZ / 1000000, camera_jpeg_quality(), camera_error(),
                   static_cast<unsigned>(crash_record().count), stage_name(crash_record().crash_stage),
-                  static_cast<unsigned>(crash_record().crash_reason), DEFAULT_DET_CONF, DEFAULT_TRIGGER_CONF, DEFAULT_NMS_IOU);
+                  static_cast<unsigned>(crash_record().crash_reason), DEFAULT_DET_CONF, DEFAULT_TRIGGER_CONF, DEFAULT_NMS_IOU,
+                  json_bool(model_has_keypoints()));
     const char *separator = "";
     for (const auto &head : model_heads()) {
         Serial.printf("%s{\"stride\":%d,\"h\":%d,\"w\":%d,\"box_dtype\":\"%s\",\"cls_dtype\":\"%s\"}",

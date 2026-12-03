@@ -8,12 +8,19 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import struct
 import sys
 import threading
 import time
 import zlib
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Non-POSIX platforms fall back to index-based OpenCV capture.
 
 from PyQt6.QtCore import QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -33,6 +40,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -71,7 +79,7 @@ MERGE_IOS_THR = 0.65
 JPEG_QUALITIES = (90, 80, 70, 60, 50)  # 'F' uses the first one whose JPEG fits on the board.
 SNAPSHOT_MIN_SIDE = 1000  # Saved images are enlarged to at least this size so the labels stay readable.
 INFO_BAR_H = 52
-DEFAULT_SIM_MODEL = PROJECT_ROOT / "runs/detect/yolo11n_p3p4_head_320_rebal_e80/weights/best.pt"
+DEFAULT_SIM_MODEL = PROJECT_ROOT / "new_model/weights/best.pt"
 DEFAULT_SIM_IMGSZ = 320
 
 # Light theme; every status color has at least 4.5:1 contrast on WINDOW_BG.
@@ -792,12 +800,126 @@ def save_snapshot(save_dir: Path, annotated: QImage, raw_bgr: np.ndarray, meta: 
     return png_path
 
 
+VIDIOC_QUERYCAP = 0x80685600  # Linux V4L2 ioctl to read card name, bus_info and capabilities.
+V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+V4L2_CAP_DEVICE_CAPS = 0x80000000
+CAMERA_SCAN_MS = 1500  # Poll interval for hot-plugged or disconnected webcams.
+BUILTIN_CAMERA_HINTS = ("integrated", "built-in", "internal", "facetime")
+
+
+@dataclass(frozen=True)
+class CameraDevice:
+    """One capture-capable local webcam detected via V4L2."""
+
+    device: str
+    name: str
+    bus: str
+    external: bool
+
+    @property
+    def label(self) -> str:
+        """Short display label for the camera selector and window headers."""
+        return f"{self.name} ({Path(self.device).name})"
+
+
+def _is_external_v4l2(sys_node: Path, name: str) -> bool:
+    """Return True for removable/external USB webcams and False for built-in laptop cameras."""
+    dev_link = sys_node / "device"
+    if dev_link.exists():
+        resolved = dev_link.resolve()
+        for parent in (resolved, *resolved.parents):
+            rem = parent / "removable"
+            if rem.exists():
+                try:
+                    val = rem.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                except OSError:
+                    break
+                if val == "removable":
+                    return True
+                if val == "fixed":
+                    return False
+                break
+    lower = name.lower()
+    return not any(hint in lower for hint in BUILTIN_CAMERA_HINTS)
+
+
+def list_webcams() -> list[CameraDevice]:
+    """List capture-capable Linux V4L2 webcams, deduplicating secondary IR/metadata nodes per USB bus."""
+    v4l_root = Path("/sys/class/video4linux")
+    if fcntl is None or not v4l_root.is_dir():
+        return []
+
+    nodes = sorted(
+        (p for p in v4l_root.glob("video*") if p.name[5:].isdigit()),
+        key=lambda p: int(p.name[5:]),
+    )
+    cameras: list[CameraDevice] = []
+    seen_buses: set[str] = set()
+    for node in nodes:
+        dev = f"/dev/{node.name}"
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(104)
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, buf)
+            card = buf[16:48].split(b"\0", 1)[0].decode("utf-8", errors="ignore").strip()
+            bus = buf[48:80].split(b"\0", 1)[0].decode("utf-8", errors="ignore").strip()
+            caps, dev_caps = struct.unpack_from("<II", buf, 84)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+
+        eff_caps = dev_caps if (caps & V4L2_CAP_DEVICE_CAPS) else caps
+        if not (eff_caps & V4L2_CAP_VIDEO_CAPTURE):
+            continue
+        if bus and bus in seen_buses:
+            continue  # Skip secondary capture nodes (e.g. IR camera) on the same physical webcam.
+        if bus:
+            seen_buses.add(bus)
+        name = card or node.name
+        cameras.append(CameraDevice(device=dev, name=name, bus=bus, external=_is_external_v4l2(node, name)))
+    return cameras
+
+
+def normalize_camera_arg(camera: str) -> str:
+    """Convert a numeric camera index like '0' to '/dev/video0' on Linux when V4L2 sysfs is present."""
+    if camera.isdigit() and Path("/sys/class/video4linux").is_dir():
+        return f"/dev/video{camera}"
+    return camera
+
+
+def pick_preferred_camera(cameras: list[CameraDevice]) -> CameraDevice | None:
+    """Prefer the most recently added external webcam, falling back to the first available camera."""
+    if not cameras:
+        return None
+    externals = [c for c in cameras if c.external]
+    return externals[-1] if externals else cameras[0]
+
+
 def open_webcam(camera: str, width: int, height: int) -> cv2.VideoCapture | None:
     """Open local webcam by index or device path and request the target resolution."""
-    src: int | str = int(camera) if camera.isdigit() else camera
-    cap = cv2.VideoCapture(src)
-    if not cap.isOpened():
-        return None
+    if camera.isdigit():
+        src: int | str = int(camera)
+    elif camera.startswith("/dev/video") and camera[10:].isdigit():
+        if not Path(camera).exists():
+            return None
+        src = int(camera[10:])  # Integer index avoids V4L2/FFmpeg fallback warnings if unplugged mid-open.
+    else:
+        src = camera
+    cap: cv2.VideoCapture | None = None
+    if hasattr(cv2, "CAP_V4L2") and Path("/sys/class/video4linux").is_dir():
+        cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            cap = None
+    if cap is None:
+        cap = cv2.VideoCapture(src)
+        if not cap.isOpened():
+            cap.release()
+            return None
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -810,16 +932,22 @@ class WebcamReader:
     def __init__(self, cap: cv2.VideoCapture) -> None:
         self.cap = cap
         self.frame: np.ndarray | None = None  # Newest frame; replaced, never modified, so sharing it is safe.
+        self.disconnected = False  # True after sustained read failures (e.g. unplugged USB webcam).
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
+        fail_count = 0
         while not self._stop.is_set():
             ok, frame = self.cap.read()
             if ok and frame is not None:
                 self.frame = frame
+                fail_count = 0
             else:
+                fail_count += 1
+                if fail_count >= 30:
+                    self.disconnected = True
                 self._stop.wait(0.05)
         self.cap.release()  # Released here so it never happens during a read.
 
@@ -851,6 +979,13 @@ class ImageCanvas(QWidget):
     def set_image(self, img_bgr: np.ndarray, meta: dict | None = None) -> None:
         """Show a BGR image and, optionally, its detections."""
         self._frame, self._meta, self._scaled = img_bgr, meta, None
+        self.update()
+
+    def clear(self, placeholder: str | None = None) -> None:
+        """Clear the displayed image and optionally update the placeholder text."""
+        self._frame, self._meta, self._scaled = None, None, None
+        if placeholder is not None:
+            self._placeholder = placeholder
         self.update()
 
     def set_show_tiles(self, show: bool) -> None:
@@ -924,12 +1059,23 @@ class ViewerWindow(QMainWindow):
         max_frame_pixels: int,
         board_proportional_zoom: bool = False,
         live_default: bool = False,
+        camera_device: str | None = None,
+        known_cameras: list[CameraDevice] | None = None,
+        cam_width: int = 1280,
+        cam_height: int = 720,
+        no_camera: bool = False,
     ) -> None:
         super().__init__()
         self.client, self.imgsz, self.cfg = client, imgsz, cfg
         self.is_simulated = bool(getattr(client, "is_simulated", False))
         self.backend_label = str(getattr(client, "backend_label", "ESP32-S3"))
         self.webcam = WebcamReader(cap) if cap is not None else None
+        self.current_camera = camera_device if cap is not None else None
+        self.known_cameras: list[CameraDevice] = list(known_cameras or [])
+        self.cam_width, self.cam_height = cam_width, cam_height
+        self.no_camera = no_camera
+        self._pending_camera: str | None = None  # Deferred hot-plug device if udev is still initializing it.
+        self._live_default = bool(live_default)
         self.save_dir, self.max_jpeg_bytes = save_dir, max_jpeg_bytes  # 0 bytes means send raw tiles.
         self.max_frame_pixels = max_frame_pixels  # Larger images are shrunk before they are sent as JPEG.
         self.board_proportional_zoom = board_proportional_zoom
@@ -943,6 +1089,7 @@ class ViewerWindow(QMainWindow):
         self._last_live_done_t: float | None = None
         self.result_frame: np.ndarray | None = None
         self.result_meta: dict | None = None
+        self._status_color: str | None = None
         self.seq = 0
 
         self.signals = InferSignals()
@@ -950,18 +1097,29 @@ class ViewerWindow(QMainWindow):
         self.signals.failed.connect(self._on_infer_failed)
         self.signals.loaded.connect(self._on_infer_loaded)
 
+        self._work_queue: queue.Queue[tuple[Callable[[], np.ndarray], str, InferConfig, bool] | None] = queue.Queue()
+        self._worker_thread = threading.Thread(target=self._infer_worker_loop, daemon=True)
+        self._worker_thread.start()
+
         title_prefix = f"Head Detector [{self.backend_label}]" if self.is_simulated else "ESP32-S3 Head Detector"
         self.setWindowTitle(f"{title_prefix} — Webcam (720p) & Drag-and-Drop")
         self.resize(1520, 760)
         self.setAcceptDrops(True)
 
         self._build_ui()
+        self._refresh_camera_combo()
+        self._update_camera_header()
         self._bind_shortcuts()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_webcam)
         if self.webcam is not None:
             self.timer.start(16)
+
+        self.cam_scan_timer = QTimer(self)
+        self.cam_scan_timer.timeout.connect(self._scan_webcams)
+        if not self.no_camera:
+            self.cam_scan_timer.start(CAMERA_SCAN_MS)
 
     def _build_ui(self) -> None:
         """Assemble the side-by-side panels and bottom control bar."""
@@ -1010,6 +1168,14 @@ class ViewerWindow(QMainWindow):
         self.chk_live.setEnabled(self.webcam is not None)
         self.chk_live.toggled.connect(self._on_live_toggled)
         ctrl.addWidget(self.chk_live)
+
+        self.cmb_camera = QComboBox()
+        self.cmb_camera.setMinimumWidth(180)
+        self.cmb_camera.setToolTip("Detected webcams (new webcams are selected automatically)")
+        self.cmb_camera.currentIndexChanged.connect(self._on_camera_selected)
+        if not self.no_camera:
+            ctrl.addWidget(QLabel("Camera:"))
+            ctrl.addWidget(self.cmb_camera)
 
         self.btn_infer = QPushButton("Infer Webcam (S)")
         self.btn_infer.setEnabled(self.webcam is not None)
@@ -1107,7 +1273,152 @@ class ViewerWindow(QMainWindow):
 
     def _set_status(self, text: str, color: str = OK_COLOR) -> None:
         self.status_lbl.setText(text)
-        self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
+        if color != self._status_color:
+            self._status_color = color
+            self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
+
+    def _camera_name(self, device: str | None) -> str:
+        """Return a friendly display name for a camera device path."""
+        if not device:
+            return "Unavailable"
+        for cam in self.known_cameras:
+            if cam.device == device:
+                return cam.label
+        return device
+
+    def _update_camera_header(self) -> None:
+        """Update the left panel title with the active camera name and resolution."""
+        if self.webcam is None:
+            self.left_title.setText("Live Webcam — Press L for Live, S to Infer  |  or Drag & Drop Any Image")
+            return
+        act_w = int(self.webcam.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        act_h = int(self.webcam.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        res_str = f"{act_w}x{act_h}" if act_w > 0 and act_h > 0 else f"{self.cam_width}x{self.cam_height}"
+        self.left_title.setText(
+            f"Live Webcam — {self._camera_name(self.current_camera)} ({res_str}) — "
+            "Press L for Live, S to Infer  |  or Drag & Drop Any Image"
+        )
+
+    def _refresh_camera_combo(self) -> None:
+        """Rebuild the camera selector dropdown without triggering a camera switch."""
+        self.cmb_camera.blockSignals(True)
+        self.cmb_camera.clear()
+        if not self.known_cameras:
+            if self.current_camera:
+                self.cmb_camera.addItem(self.current_camera, self.current_camera)
+                self.cmb_camera.setEnabled(True)
+            else:
+                self.cmb_camera.addItem("No webcam detected", None)
+                self.cmb_camera.setEnabled(False)
+        else:
+            for cam in self.known_cameras:
+                self.cmb_camera.addItem(cam.label, cam.device)
+            self.cmb_camera.setEnabled(True)
+            if self.current_camera:
+                idx = self.cmb_camera.findData(self.current_camera)
+                if idx >= 0:
+                    self.cmb_camera.setCurrentIndex(idx)
+        self.cmb_camera.blockSignals(False)
+
+    def _on_camera_selected(self, index: int) -> None:
+        """Switch to the webcam chosen manually from the dropdown."""
+        if self._closing or index < 0:
+            return
+        device = self.cmb_camera.itemData(index)
+        if not device or device == self.current_camera:
+            return
+        self._pending_camera = None
+        self._switch_camera(str(device), reason="Switched to")
+
+    def _detach_camera(self) -> None:
+        """Release the current webcam cleanly when no camera is available."""
+        self.timer.stop()
+        if self.webcam is not None:
+            self.webcam.close()
+            self.webcam = None
+        self.current_camera = None
+        self.latest_frame = None
+        self._last_inferred_frame = None
+        if self.live_mode:
+            self._set_live_mode(False)
+        self.chk_live.setEnabled(False)
+        self.btn_infer.setEnabled(False)
+        self.left_canvas.clear("Webcam unavailable.\n\nConnect a webcam, drag & drop an image,\nor click 'Open Image...' below.")
+        self._update_camera_header()
+        self._refresh_camera_combo()
+        self._set_status("Webcam disconnected — waiting for a webcam or dropped image", WARN_COLOR)
+
+    def _switch_camera(self, device: str, reason: str = "Switched to") -> bool:
+        """Open a new webcam device and replace the active WebcamReader."""
+        was_missing = self.webcam is None
+        cap = open_webcam(device, self.cam_width, self.cam_height)
+        if cap is None:
+            return False
+        if self.webcam is not None:
+            self.webcam.close()
+        self.webcam = WebcamReader(cap)
+        self.current_camera = device
+        self._pending_camera = None
+        self.latest_frame = None
+        self._last_inferred_frame = None
+        self.left_canvas.clear(f"Starting {self._camera_name(device)}...")
+        self.chk_live.setEnabled(True)
+        if not self.busy:
+            self.btn_infer.setEnabled(True)
+        if not self.timer.isActive():
+            self.timer.start(16)
+        self._update_camera_header()
+        self._refresh_camera_combo()
+        act_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        act_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        label = self._camera_name(device)
+        print(f"{reason} webcam -> {label} at {act_w}x{act_h} (requested {self.cam_width}x{self.cam_height})")
+        if was_missing and self._live_default and not self.live_mode:
+            self._set_live_mode(True)
+        self._set_status(f"{reason}: {label}", INFO_COLOR)
+        return True
+
+    def _scan_webcams(self) -> None:
+        """Detect hot-plugged or disconnected webcams and switch automatically."""
+        if self._closing or self.no_camera:
+            return
+        cameras = list_webcams()
+        prev_devs = {c.device for c in self.known_cameras}
+        cur_devs = {c.device for c in cameras}
+        added = [c for c in cameras if c.device not in prev_devs]
+        removed = prev_devs - cur_devs
+
+        if [c.device for c in cameras] != [c.device for c in self.known_cameras]:
+            self.known_cameras = cameras
+            self._refresh_camera_combo()
+
+        if self._pending_camera is not None:
+            if self._pending_camera not in cur_devs:
+                self._pending_camera = None
+            elif self._switch_camera(self._pending_camera, reason="Detected"):
+                return
+
+        if added:
+            target = pick_preferred_camera(added)
+            if target is not None and target.device != self.current_camera:
+                if not self._switch_camera(target.device, reason="Detected"):
+                    self._pending_camera = target.device
+                return
+
+        current_lost = (
+            self.current_camera in removed
+            or self.webcam is None
+            or self.webcam.disconnected
+        )
+        if current_lost:
+            fallback = pick_preferred_camera(cameras)
+            if fallback is not None:
+                if fallback.device != self.current_camera or self.webcam is None or self.webcam.disconnected:
+                    reason = "Detected" if self.webcam is None else "Switched to"
+                    if not self._switch_camera(fallback.device, reason=reason):
+                        self._pending_camera = fallback.device
+            elif self.webcam is not None:
+                self._detach_camera()
 
     def _poll_webcam(self) -> None:
         """Show the newest webcam frame and kick off live inference when enabled."""
@@ -1131,25 +1442,17 @@ class ViewerWindow(QMainWindow):
         if not self._closing and not is_live:
             self._set_status(f"Inferring {name} on {self.backend_label}...", INFO_COLOR)
 
-    def _start_infer(self, load_frame: Callable[[], np.ndarray], source_label: str, is_live: bool = False) -> None:
-        """Load a frame and run inference on a background thread."""
-        if self._closing:
-            return
-        if self.busy:
-            if not is_live:
-                self._pending_job = (load_frame, source_label)
-                self._set_status(f"Queued {source_label} (finishing current frame)...", INFO_COLOR)
-            return
-        self.busy = True
-        if not is_live:
-            self.btn_infer.setEnabled(False)
-            self.btn_open.setEnabled(False)
-            self._set_status(f"Loading {source_label}...", INFO_COLOR)
-        job_cfg = replace(self.cfg)  # A copy, so changing the controls does not affect a running job.
-
-        def worker() -> None:
+    def _infer_worker_loop(self) -> None:
+        """Run all inference jobs on one persistent thread so CUDA/PyTorch/Qt per-thread state never leaks."""
+        while True:
+            job = self._work_queue.get()
+            if job is None or self._closing:
+                return
+            load_frame, source_label, job_cfg, is_live = job
             try:
                 frame = load_frame()
+                if self._closing:
+                    return
                 self.signals.loaded.emit(source_label, is_live)
                 retries_before = self.client.retries
                 use_jpeg = (
@@ -1164,11 +1467,28 @@ class ViewerWindow(QMainWindow):
                 else:
                     meta = infer_frame_guided_roi(self.client, frame, self.imgsz, job_cfg, source_label)
                 meta["retries"] = self.client.retries - retries_before
-                self.signals.done.emit(frame, meta, is_live)
+                if not self._closing:
+                    self.signals.done.emit(frame, meta, is_live)
             except Exception as exc:
-                self.signals.failed.emit(str(exc), is_live)
+                if not self._closing:
+                    self.signals.failed.emit(str(exc), is_live)
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _start_infer(self, load_frame: Callable[[], np.ndarray], source_label: str, is_live: bool = False) -> None:
+        """Queue a frame for inference on the persistent background worker thread."""
+        if self._closing:
+            return
+        if self.busy:
+            if not is_live:
+                self._pending_job = (load_frame, source_label)
+                self._set_status(f"Queued {source_label} (finishing current frame)...", INFO_COLOR)
+            return
+        self.busy = True
+        if not is_live:
+            self.btn_infer.setEnabled(False)
+            self.btn_open.setEnabled(False)
+            self._set_status(f"Loading {source_label}...", INFO_COLOR)
+        job_cfg = replace(self.cfg)  # A copy, so changing the controls does not affect a running job.
+        self._work_queue.put((load_frame, source_label, job_cfg, is_live))
 
     def infer_webcam(self) -> None:
         """Pause live mode (if active) and run a single inference on the current webcam frame."""
@@ -1348,8 +1668,11 @@ class ViewerWindow(QMainWindow):
         self._closing = True
         self.live_mode = False
         self.timer.stop()
+        self.cam_scan_timer.stop()
+        self._work_queue.put(None)
         if self.webcam is not None:
             self.webcam.close()
+        self._worker_thread.join(timeout=2.0)
         self.client.close()
         super().closeEvent(event)
 
@@ -1363,7 +1686,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto", help="Simulation device: 'auto' (CUDA if available), 'cpu', or '0'.")
     p.add_argument("--live", action="store_true", help="Auto-start continuous live webcam inference on startup.")
     p.add_argument("--no-live", action="store_true", help="Keep simulation on-demand instead of auto-starting live mode.")
-    p.add_argument("--camera", type=str, default="0", help="Webcam index (e.g. 0) or device path (e.g. /dev/video0).")
+    p.add_argument(
+        "--camera",
+        type=str,
+        default="auto",
+        help="Webcam: 'auto' (prefers external webcam and auto-switches), index (e.g. 0), or path (e.g. /dev/video0).",
+    )
     p.add_argument("--no-camera", action="store_true", help="Start without opening a webcam (drag-and-drop / Open Image only).")
     p.add_argument("--width", type=int, default=1280, help="Requested webcam width (default: 1280).")
     p.add_argument("--height", type=int, default=720, help="Requested webcam height (default: 720).")
@@ -1450,20 +1778,57 @@ def main() -> None:
             print("Warning: the board's firmware does not have this app's zoom planner. Sending raw tiles, about 0.65 s slower per pass.")
         max_frame_pixels = int(info.get("max_frame_pixels", 0))
 
-    cap = None if args.no_camera else open_webcam(args.camera, args.width, args.height)
-    if cap is not None:
+    known_cameras: list[CameraDevice] = [] if args.no_camera else list_webcams()
+    cap: cv2.VideoCapture | None = None
+    active_camera: str | None = None
+    if not args.no_camera:
+        if known_cameras:
+            listed = ", ".join(f"{c.label}{'[ext]' if c.external else ''}" for c in known_cameras)
+            print(f"Detected webcams: {listed}")
+        candidates: list[str] = []
+        if args.camera.lower() != "auto":
+            candidates.append(normalize_camera_arg(args.camera))
+        externals = [c.device for c in reversed(known_cameras) if c.external]
+        internals = [c.device for c in known_cameras if not c.external]
+        for dev in (*externals, *internals):
+            if dev not in candidates:
+                candidates.append(dev)
+        if not candidates:
+            candidates.append("0")
+
+        for dev in candidates:
+            cap = open_webcam(dev, args.width, args.height)
+            if cap is not None:
+                active_camera = dev
+                break
+
+    if cap is not None and active_camera is not None:
         act_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         act_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        print(f"Webcam {args.camera!r} opened at {act_w}x{act_h} (requested {args.width}x{args.height})")
+        cam_name = next((c.label for c in known_cameras if c.device == active_camera), active_camera)
+        print(f"Webcam {cam_name} opened at {act_w}x{act_h} (requested {args.width}x{args.height})")
     elif not args.no_camera:
-        print(f"Warning: could not open webcam {args.camera!r}; drag-and-drop / Open Image still available.")
+        print(f"Warning: could not open webcam ({args.camera!r}); waiting for hot-plug or drag-and-drop / Open Image.")
 
     live_default = bool((client.is_simulated and not args.no_live) or args.live)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # Unlike some desktop styles, Fusion uses every color in the palette.
     app.setPalette(light_palette())
     win = ViewerWindow(
-        client, imgsz, cfg, cap, args.save_dir, max_jpeg_bytes, max_frame_pixels, board_proportional_zoom, live_default
+        client,
+        imgsz,
+        cfg,
+        cap,
+        args.save_dir,
+        max_jpeg_bytes,
+        max_frame_pixels,
+        board_proportional_zoom,
+        live_default,
+        camera_device=active_camera,
+        known_cameras=known_cameras,
+        cam_width=args.width,
+        cam_height=args.height,
+        no_camera=args.no_camera,
     )
     win.show()
     sys.exit(app.exec())

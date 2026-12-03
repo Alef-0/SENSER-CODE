@@ -555,18 +555,24 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
 
     ngrok_proc: subprocess.Popen[bytes] | None = None
+    public_url: str | None = None
     if args.ngrok:
-        cmd = ["ngrok", "http", str(args.port)]
+        cmd = ["ngrok", "http", "--log=stdout", "--log-level=warn"]
         if args.ngrok_domain:
-            cmd = ["ngrok", "http", f"--domain={args.ngrok_domain}", str(args.port)]
+            domain = args.ngrok_domain.removeprefix("https://").removeprefix("http://").rstrip("/")
+            public_url = f"https://{domain}"
+            cmd.append(f"--url={public_url}")
+        cmd.append(str(args.port))
         ngrok_proc = subprocess.Popen(cmd)
 
     print(f"API server listening on http://{args.host}:{args.port}", flush=True)
+    if public_url:
+        print(f"  Public URL:     {public_url}", flush=True)
     print(f"  Public GET:     /Image (with boxes), /Image/raw, /Camera, /Sensor, /JSON (merged), /, /health", flush=True)
     print(f"  Protected POST: /Image, /Camera, /Sensor, /JSON (X-Publisher-Id: {args.publisher_id})", flush=True)
     if not args.ngrok:
         print(f"  Expose with:    ngrok http {args.port}", flush=True)
-        print(f"  Static domain:  ngrok http --domain=<your-domain>.ngrok-free.app {args.port}", flush=True)
+        print(f"  Static domain:  ngrok http --url=https://<your-domain>.ngrok-free.dev {args.port}", flush=True)
 
     try:
         server.serve_forever()
@@ -574,9 +580,12 @@ def main() -> None:
         print("\nShutting down server...", flush=True)
     finally:
         server.server_close()
-        if ngrok_proc is not None:
+        if ngrok_proc is not None and ngrok_proc.poll() is None:
             ngrok_proc.terminate()
-            ngrok_proc.wait(timeout=5)
+            try:
+                ngrok_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ngrok_proc.kill()
 
 
 if __name__ == "__main__":

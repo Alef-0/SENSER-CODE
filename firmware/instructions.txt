@@ -40,9 +40,10 @@ The port is usually /dev/ttyACM0. To check:
    Run the normal upload command again to turn it off.
 
 3. Flash the model (first time, or when the model changes)
-   "pio run -t upload" does not flash the model. Use best_split40.espdl, not
-   best.espdl:
-    ~/.platformio/packages/tool-esptool/esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 --before default-reset --after hard-reset write-flash -z 0x310000 ../runs/detect/yolo11n_p3p4_head_320_rebal_e80/weights/best_split40.espdl
+   "pio run -t upload" does not flash the model. Use best_pose_split40.espdl
+   (full head + 5 face keypoints, or best_head_split40.espdl for head boxes
+   only), not the unsplit .espdl:
+    ~/.platformio/packages/tool-esptool/esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 --before default-reset --after hard-reset write-flash -z 0x310000 ../new_model/weights/best_pose_split40.espdl
 
 4. Delete the build files, for example after changing the libraries
     pio run -t clean

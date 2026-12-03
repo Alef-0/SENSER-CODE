@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/app_config.h"
 #include "core/boxes.h"
 #include "core/types.h"
 #include "model/model.h"
@@ -47,6 +48,7 @@ std::vector<BoxDet> decode_heads(float conf_thr, float iou_thr, int max_det) {
     for (const auto &head : model_heads()) {
         const float cls_scale = DL_SCALE(head.cls->exponent.get());
         const float box_scale = DL_SCALE(head.box->exponent.get());
+        const float kpt_scale = head.kpt ? DL_SCALE(head.kpt->exponent.get()) : 0.0f;
         const auto to_pixels = [&](float cells) {
             return std::clamp(cells * head.stride, 0.0f, static_cast<float>(model_imgsz()));
         };
@@ -61,9 +63,23 @@ std::vector<BoxDet> decode_heads(float conf_thr, float iou_thr, int max_det) {
                     dist[side] = decode_side(head.box, cell * BOX_CHANNELS + side * REG_MAX, box_scale);
                 }
                 const float cx = x + 0.5f, cy = y + 0.5f;
-                candidates.push_back({to_pixels(cx - dist[0]), to_pixels(cy - dist[1]),
-                                      to_pixels(cx + dist[2]), to_pixels(cy + dist[3]),
-                                      1.0f / (1.0f + expf(-logit))});
+                BoxDet det = {to_pixels(cx - dist[0]), to_pixels(cy - dist[1]),
+                              to_pixels(cx + dist[2]), to_pixels(cy + dist[3]),
+                              1.0f / (1.0f + expf(-logit))};
+                if (head.kpt) {
+                    const int base = cell * KPT_CHANNELS;
+                    int visible = 0;
+                    for (int k = 0; k < FACE_KPTS; ++k) {
+                        const float raw_x = dequantize(head.kpt, base + k * 3 + 0, kpt_scale);
+                        const float raw_y = dequantize(head.kpt, base + k * 3 + 1, kpt_scale);
+                        const float raw_v = dequantize(head.kpt, base + k * 3 + 2, kpt_scale);
+                        const float vis = 1.0f / (1.0f + expf(-raw_v));
+                        det.kpts[k] = {to_pixels(raw_x * 2.0f + x), to_pixels(raw_y * 2.0f + y), vis};
+                        if (vis >= FACE_KPT_VIS_THR) ++visible;
+                    }
+                    det.has_face = visible >= FACE_KPT_MIN_VISIBLE;
+                }
+                candidates.push_back(det);
             }
         }
     }
